@@ -18,6 +18,12 @@ const CHAINS = {
   sol: { name: "Solana", symbol: "SOL" },
 };
 
+const ETH_TOKENS = {
+  USDT: { address: "0xdAC17F958D2ee523a2206206994597C13D831ec7", decimals: 6 },
+  USDC: { address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", decimals: 6 },
+};
+const ERC20_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -36,7 +42,7 @@ export default {
   },
 
   async scheduled(controller, env, ctx) {
-    ctx.waitUntil(Promise.all([checkAllWallets(env), scanSolUsdtTransactions(env)]));
+    ctx.waitUntil(Promise.all([checkAllWallets(env), scanSolUsdtTransactions(env), scanEthTokenTransactions(env)]));
   },
 };
 
@@ -92,6 +98,15 @@ async function handleTelegramUpdate(update, env) {
         console.error("Automatic USDT setup failed", error?.message || error);
       }
     }
+    if (chain === "eth") {
+      try {
+        const balances = await initializeEthTokenMonitoring(record, env);
+        reply += "\nEthereum USDT + USDC monitoring enabled. USDT: " + formatAmount(balances.USDT) + ", USDC: " + formatAmount(balances.USDC);
+      } catch (error) {
+        reply += "\nEthereum token setup pending. Use /watchtokens " + id + ". Error: " + (error?.message || "RPC error");
+        console.error("Automatic Ethereum token setup failed", error?.message || error);
+      }
+    }
     return sendTelegram(env, chatId, reply);
   }
 
@@ -138,6 +153,16 @@ async function handleTelegramUpdate(update, env) {
             tokenStatus = "USDT: lookup error (" + (error?.message || "unknown") + ")";
           }
         }
+      } else if (wallet.chain === "eth") {
+        const cursor = await env.CRYPTO_TRACKER_KV.get("erc20-block:" + wallet.id);
+        if (cursor !== null) {
+          try {
+            const balances = await getEthTokenBalances(wallet.address, env);
+            tokenStatus = "USDT: " + formatAmount(balances.USDT) + " | USDC: " + formatAmount(balances.USDC) + " (monitoring initialized)";
+          } catch (error) {
+            tokenStatus = "Ethereum token lookup error (" + (error?.message || "unknown") + ")";
+          }
+        } else tokenStatus = "Ethereum USDT + USDC: not initialized";
       }
       lines.push(wallet.label + " (" + wallet.chain + ")\\nID: " + wallet.id + "\\n" + nativeStatus + "\\n" + tokenStatus);
     }
@@ -169,6 +194,21 @@ async function handleTelegramUpdate(update, env) {
       }
     }
     return sendTelegram(env, chatId, lines.join("\n\n"));
+  }
+
+  if (command === "/watchtokens") {
+    if (!parts[1]) return sendTelegram(env, chatId, "Usage: /watchtokens <wallet-id>");
+    const wallet = (await getWallets(env)).find(w => w.id === parts[1] && w.chain === "eth");
+    if (!wallet) return sendTelegram(env, chatId, "Ethereum wallet ID not found. Use /wallets.");
+    try {
+      const balances = await initializeEthTokenMonitoring(wallet, env);
+      return sendTelegram(env, chatId, "Ethereum USDT + USDC monitoring enabled for " + wallet.label +
+        "\nUSDT: " + formatAmount(balances.USDT) + "\nUSDC: " + formatAmount(balances.USDC) +
+        "\nTransaction alerts are active from now.");
+    } catch (error) {
+      console.error("Ethereum token setup failed", error?.message || error);
+      return sendTelegram(env, chatId, "Could not initialize Ethereum token monitoring: " + (error?.message || "unknown RPC error"));
+    }
   }
 
   if (command === "/watchusdt") {
@@ -261,6 +301,85 @@ async function checkAllWallets(env) {
       }
     } catch (error) {
       console.error("Scan failed for", wallet.id, error?.message || error);
+    }
+  }
+}
+
+function ethAddressTopic(address) {
+  return "0x" + address.toLowerCase().replace(/^0x/, "").padStart(64, "0");
+}
+
+async function getEthBlockNumber(env) {
+  const rpc = env.ETH_RPC_URL || "https://ethereum-rpc.publicnode.com";
+  return Number(BigInt(await rpcCall(rpc, "eth_blockNumber", [])));
+}
+
+async function getEthTokenBalances(address, env) {
+  const rpc = env.ETH_RPC_URL || "https://ethereum-rpc.publicnode.com";
+  const data = "0x70a08231" + address.toLowerCase().replace(/^0x/, "").padStart(64, "0");
+  const balances = {};
+  for (const [symbol, token] of Object.entries(ETH_TOKENS)) {
+    const result = await rpcCall(rpc, "eth_call", [{ to: token.address, data }, "latest"]);
+    const raw = BigInt(result || "0x0");
+    balances[symbol] = Number(raw) / (10 ** token.decimals);
+    balances[symbol + "Raw"] = raw.toString();
+  }
+  return balances;
+}
+
+async function initializeEthTokenMonitoring(wallet, env) {
+  const balances = await getEthTokenBalances(wallet.address, env);
+  const block = await getEthBlockNumber(env);
+  await env.CRYPTO_TRACKER_KV.put("erc20-block:" + wallet.id, String(block));
+  for (const symbol of Object.keys(ETH_TOKENS)) {
+    await env.CRYPTO_TRACKER_KV.put("erc20:" + wallet.id + ":" + symbol, balances[symbol + "Raw"]);
+  }
+  return balances;
+}
+
+async function scanEthTokenTransactions(env) {
+  const wallets = (await getWallets(env)).filter(w => w.chain === "eth");
+  const rpc = env.ETH_RPC_URL || "https://ethereum-rpc.publicnode.com";
+  for (const wallet of wallets) {
+    try {
+      const cursorKey = "erc20-block:" + wallet.id;
+      let cursor = await env.CRYPTO_TRACKER_KV.get(cursorKey);
+      if (cursor === null) {
+        await initializeEthTokenMonitoring(wallet, env);
+        continue;
+      }
+      const latest = await getEthBlockNumber(env);
+      const fromBlock = Number(cursor) + 1;
+      if (fromBlock > latest) continue;
+      const toBlock = Math.min(latest, fromBlock + 1999);
+      const walletTopic = ethAddressTopic(wallet.address);
+      for (const [symbol, token] of Object.entries(ETH_TOKENS)) {
+        const filters = [
+          { fromBlock: "0x" + fromBlock.toString(16), toBlock: "0x" + toBlock.toString(16), address: token.address, topics: [ERC20_TRANSFER_TOPIC, null, walletTopic] },
+          { fromBlock: "0x" + fromBlock.toString(16), toBlock: "0x" + toBlock.toString(16), address: token.address, topics: [ERC20_TRANSFER_TOPIC, walletTopic] }
+        ];
+        for (let i = 0; i < filters.length; i++) {
+          const logs = await rpcCall(rpc, "eth_getLogs", [filters[i]]);
+          for (const log of logs || []) {
+            const dedupeKey = "erc20-tx:" + wallet.id + ":" + log.transactionHash + ":" + log.logIndex;
+            if (await env.CRYPTO_TRACKER_KV.get(dedupeKey)) continue;
+            const raw = BigInt(log.data || "0x0");
+            if (raw === 0n) continue;
+            const amount = Number(raw) / (10 ** token.decimals);
+            const direction = i === 0 ? "INCOMING" : "OUTGOING";
+            await sendTelegram(env, env.TELEGRAM_USER_ID,
+              direction + " " + symbol + "\nWallet: " + wallet.label +
+              "\nAmount: " + formatAmount(amount) + " " + symbol +
+              "\nTransaction: https://etherscan.io/tx/" + log.transactionHash);
+            await env.CRYPTO_TRACKER_KV.put(dedupeKey, "1");
+          }
+        }
+        const balances = await getEthTokenBalances(wallet.address, env);
+        await env.CRYPTO_TRACKER_KV.put("erc20:" + wallet.id + ":" + symbol, balances[symbol + "Raw"]);
+      }
+      await env.CRYPTO_TRACKER_KV.put(cursorKey, String(toBlock));
+    } catch (error) {
+      console.error("Ethereum token scan failed", wallet.id, error?.message || error);
     }
   }
 }
