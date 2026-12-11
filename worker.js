@@ -678,12 +678,8 @@ async function getMarketPrices(env) {
   } catch (error) { console.warn("Binance price lookup failed", error?.message || error); }
 
   try {
-    const [solData, usdtData, usdcData] = await Promise.all([
-      requestJson("https://api.exchange.coinbase.com/products/SOL-USD/ticker"),
-      requestJson("https://api.exchange.coinbase.com/products/USDT-USD/ticker"),
-      requestJson("https://api.exchange.coinbase.com/products/USDC-USD/ticker")
-    ]);
-    const prices = { sol: Number(solData.price), usdt: Number(usdtData.price), usdc: Number(usdcData.price) };
+    const solData = await requestJson("https://api.exchange.coinbase.com/products/SOL-USD/ticker");
+    const prices = { sol: Number(solData.price), usdt: 1, usdc: 1 };
     if (Object.values(prices).every(value => Number.isFinite(value) && value > 0)) {
       const result = { prices, source: "Coinbase Exchange", updatedAt: now };
       await env.CRYPTO_TRACKER_KV.put(cacheKey, JSON.stringify(result), { expirationTtl: 86400 });
