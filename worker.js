@@ -57,6 +57,7 @@ async function handleTelegramUpdate(update, env) {
       "/addwallet <address> [chain] [name] — add wallet\n" +
       "/wallets — show your wallets\n" +
       "/balance — show balances\n" +
+      "/status — check wallets and monitoring\n" +
       "/usdt — show Solana USDT balances\n" +
       "/remove <wallet-id> — remove wallet\n\n" +
       "Supported: SOL, BTC, TRON, ETH and BNB. USDT on Solana can be enabled with /watchusdt <wallet-id>.");
@@ -111,6 +112,36 @@ async function handleTelegramUpdate(update, env) {
     await env.CRYPTO_TRACKER_KV.put("wallet:" + id, JSON.stringify(record));
     return sendTelegram(env, chatId,
       `Added ${label} (${CHAINS[chain].name}). Its current balance will be saved on the next scan.`);
+  }
+
+  if (command === "/status") {
+    const wallets = await getWallets(env);
+    if (!wallets.length) return sendTelegram(env, chatId, "No wallets registered yet. Use /addwallet <address>.");
+    const lines = [];
+    for (const wallet of wallets) {
+      let nativeStatus = "Native balance monitoring: active";
+      let tokenStatus = wallet.chain === "sol" ? "Solana USDT monitoring: not enabled" : "Token monitoring: not available for this wallet";
+      try {
+        const native = await getNativeBalance(wallet, env);
+        nativeStatus = native === null ? "Native balance: unavailable" : "Native balance: " + formatAmount(Number(native)) + " " + CHAINS[wallet.chain].symbol;
+      } catch (error) {
+        nativeStatus = "Native balance: error (" + (error?.message || "unknown") + ")";
+      }
+      if (wallet.chain === "sol") {
+        const baseline = await env.CRYPTO_TRACKER_KV.get("usdt:" + wallet.id);
+        if (baseline !== null) {
+          try {
+            const usdt = await getSolUsdtBalance(wallet.address, env);
+            const cursor = await env.CRYPTO_TRACKER_KV.get("usdt-sig:" + wallet.id + ":" + wallet.address);
+            tokenStatus = "USDT: " + formatAmount(usdt.amount) + " (monitoring " + (cursor !== null ? "initialized" : "not initialized") + ")";
+          } catch (error) {
+            tokenStatus = "USDT: lookup error (" + (error?.message || "unknown") + ")";
+          }
+        }
+      }
+      lines.push(wallet.label + " (" + wallet.chain + ")\\nID: " + wallet.id + "\\n" + nativeStatus + "\\n" + tokenStatus);
+    }
+    return sendTelegram(env, chatId, "WalletTracker status\\n\\n" + lines.join("\\n\\n"));
   }
 
   if (command === "/balance") {
