@@ -309,17 +309,38 @@ function ethAddressTopic(address) {
   return "0x" + address.toLowerCase().replace(/^0x/, "").padStart(64, "0");
 }
 
+const ETH_RPC_FALLBACKS = [
+  "https://ethereum-rpc.publicnode.com",
+  "https://eth.llamarpc.com",
+  "https://1rpc.io/eth"
+];
+
+function getEthRpcUrls(env) {
+  return [...new Set([env.ETH_RPC_URL, ...ETH_RPC_FALLBACKS].filter(Boolean))];
+}
+
+async function ethRpcCall(env, method, params) {
+  let lastError;
+  for (const rpc of getEthRpcUrls(env)) {
+    try {
+      return await rpcCall(rpc, method, params);
+    } catch (error) {
+      lastError = error;
+      console.warn("Ethereum RPC endpoint failed", rpc, method, error?.message || error);
+    }
+  }
+  throw new Error("All Ethereum RPC endpoints failed: " + (lastError?.message || "unknown RPC error"));
+}
+
 async function getEthBlockNumber(env) {
-  const rpc = env.ETH_RPC_URL || "https://ethereum-rpc.publicnode.com";
-  return Number(BigInt(await rpcCall(rpc, "eth_blockNumber", [])));
+  return Number(BigInt(await ethRpcCall(env, "eth_blockNumber", [])));
 }
 
 async function getEthTokenBalances(address, env) {
-  const rpc = env.ETH_RPC_URL || "https://ethereum-rpc.publicnode.com";
   const data = "0x70a08231" + address.toLowerCase().replace(/^0x/, "").padStart(64, "0");
   const balances = {};
   for (const [symbol, token] of Object.entries(ETH_TOKENS)) {
-    const result = await rpcCall(rpc, "eth_call", [{ to: token.address, data }, "latest"]);
+    const result = await ethRpcCall(env, "eth_call", [{ to: token.address, data }, "latest"]);
     const raw = BigInt(result || "0x0");
     balances[symbol] = Number(raw) / (10 ** token.decimals);
     balances[symbol + "Raw"] = raw.toString();
@@ -339,7 +360,6 @@ async function initializeEthTokenMonitoring(wallet, env) {
 
 async function scanEthTokenTransactions(env) {
   const wallets = (await getWallets(env)).filter(w => w.chain === "eth");
-  const rpc = env.ETH_RPC_URL || "https://ethereum-rpc.publicnode.com";
   for (const wallet of wallets) {
     try {
       const cursorKey = "erc20-block:" + wallet.id;
@@ -359,7 +379,7 @@ async function scanEthTokenTransactions(env) {
           { fromBlock: "0x" + fromBlock.toString(16), toBlock: "0x" + toBlock.toString(16), address: token.address, topics: [ERC20_TRANSFER_TOPIC, walletTopic] }
         ];
         for (let i = 0; i < filters.length; i++) {
-          const logs = await rpcCall(rpc, "eth_getLogs", [filters[i]]);
+          const logs = await ethRpcCall(env, "eth_getLogs", [filters[i]]);
           for (const log of logs || []) {
             const dedupeKey = "erc20-tx:" + wallet.id + ":" + log.transactionHash + ":" + log.logIndex;
             if (await env.CRYPTO_TRACKER_KV.get(dedupeKey)) continue;
@@ -490,9 +510,11 @@ async function getNativeBalance(wallet, env) {
   const { chain, address } = wallet;
 
   if (chain === "eth" || chain === "bsc") {
-    const rpc = chain === "eth"
-      ? (env.ETH_RPC_URL || "https://ethereum-rpc.publicnode.com")
-      : (env.BSC_RPC_URL || "https://bsc-rpc.publicnode.com");
+    if (chain === "eth") {
+      const hex = await ethRpcCall(env, "eth_getBalance", [address, "latest"]);
+      return (Number(BigInt(hex)) / 1e18).toString();
+    }
+    const rpc = env.BSC_RPC_URL || "https://bsc-rpc.publicnode.com";
     const hex = await rpcCall(rpc, "eth_getBalance", [address, "latest"]);
     return (Number(BigInt(hex)) / 1e18).toString();
   }
