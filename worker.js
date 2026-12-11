@@ -36,7 +36,7 @@ export default {
   },
 
   async scheduled(controller, env, ctx) {
-    ctx.waitUntil(checkAllWallets(env));
+    ctx.waitUntil(Promise.all([checkAllWallets(env), checkSolUsdt(env)]));
   },
 };
 
@@ -57,6 +57,8 @@ async function handleTelegramUpdate(update, env) {
       "/add <chain> <address> [label]\n" +
       "Chains: eth, bsc, tron, btc, sol\n" +
       "/list — show tracked wallets\n" +
+      "/watchusdt <wallet-id> — monitor Solana USDT\n" +
+      "/usdt — show tracked Solana USDT balances\n" +
       "/remove <id> — stop tracking\n\n" +
       "This version monitors native-coin balance changes only.");
   }
@@ -105,6 +107,34 @@ async function handleTelegramUpdate(update, env) {
       }
     }
     return sendTelegram(env, chatId, lines.join("\n\n"));
+  }
+
+  if (command === "/watchusdt") {
+    if (!parts[1]) return sendTelegram(env, chatId, "Usage: /watchusdt <wallet-id>");
+    const wallet = (await getWallets(env)).find(w => w.id === parts[1] && w.chain === "sol");
+    if (!wallet) return sendTelegram(env, chatId, "Solana wallet ID not found. Use /list.");
+    try {
+      const balance = await getSolUsdtBalance(wallet.address, env);
+      await env.CRYPTO_TRACKER_KV.put("usdt:" + wallet.id, balance.raw);
+      return sendTelegram(env, chatId, "USDT monitoring enabled for " + wallet.label + "\nCurrent balance: " + formatAmount(balance.amount) + " USDT\nAlerts will start from this balance.");
+    } catch (error) {
+      console.error("USDT setup failed", error?.message || error);
+      return sendTelegram(env, chatId, "Could not read Solana USDT balance: " + (error?.message || "unknown error"));
+    }
+  }
+
+  if (command === "/usdt") {
+    const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+    const tracked = [];
+    for (const wallet of wallets) {
+      const baseline = await env.CRYPTO_TRACKER_KV.get("usdt:" + wallet.id);
+      if (baseline === null) continue;
+      try {
+        const balance = await getSolUsdtBalance(wallet.address, env);
+        tracked.push(wallet.label + "\n" + formatAmount(balance.amount) + " USDT\nWallet ID: " + wallet.id);
+      } catch (error) { tracked.push(wallet.label + ": lookup failed"); }
+    }
+    return sendTelegram(env, chatId, tracked.length ? tracked.join("\n\n") : "No Solana USDT wallets tracked. Use /watchusdt <wallet-id>.");
   }
 
   if (command === "/list") {
@@ -172,6 +202,35 @@ async function checkAllWallets(env) {
   }
 }
 
+async function getSolUsdtBalance(address, env) {
+  const rpc = env.SOL_RPC_URL || "https://api.mainnet-beta.solana.com";
+  const mint = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
+  const result = await rpcCall(rpc, "getTokenAccountsByOwner", [address, { mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
+  let raw = 0n;
+  for (const account of (result.value || [])) {
+    const amount = account.account?.data?.parsed?.info?.tokenAmount?.amount;
+    if (amount) raw += BigInt(amount);
+  }
+  const rawString = raw.toString();
+  return { raw: rawString, amount: Number(rawString) / 1e6 };
+}
+
+async function checkSolUsdt(env) {
+  const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+  for (const wallet of wallets) {
+    const key = "usdt:" + wallet.id;
+    const previous = await env.CRYPTO_TRACKER_KV.get(key);
+    if (previous === null) continue;
+    try {
+      const current = await getSolUsdtBalance(wallet.address, env);
+      await env.CRYPTO_TRACKER_KV.put(key, current.raw);
+      if (current.raw !== previous) {
+        const delta = (Number(current.raw) - Number(previous)) / 1e6;
+        await sendTelegram(env, env.TELEGRAM_USER_ID, (delta > 0 ? "USDT INCREASE" : "USDT DECREASE") + ": " + wallet.label + "\n" + (delta > 0 ? "+" : "") + formatAmount(delta) + " USDT\nNew balance: " + formatAmount(current.amount) + " USDT");
+      }
+    } catch (error) { console.error("Solana USDT scan failed", wallet.id, error?.message || error); }
+  }
+}
 async function getNativeBalance(wallet, env) {
   const { chain, address } = wallet;
 
