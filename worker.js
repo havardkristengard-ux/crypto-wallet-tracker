@@ -79,16 +79,16 @@ async function handleTelegramUpdate(update, env) {
     const label = labelParts.join(" ") || address.slice(0, 8) + "…";
     const record = { id, chain, address, label, createdAt: new Date().toISOString() };
     await env.CRYPTO_TRACKER_KV.put("wallet:" + id, JSON.stringify(record));
-    let reply = "Wallet added: " + label + " (" + CHAINS[chain].name + ")\\nID: " + id;
+    let reply = "Wallet added: " + label + " (" + CHAINS[chain].name + ")\nID: " + id;
     if (chain === "sol") {
       try {
         const usdt = await getSolUsdtBalance(address, env);
         await env.CRYPTO_TRACKER_KV.put("usdt:" + id, usdt.raw);
         const signatures = await getSolSignatures(address, env, 1);
         if (signatures.length) await env.CRYPTO_TRACKER_KV.put("usdt-sig:" + id, signatures[0].signature);
-        reply += "\\nSolana USDT monitoring enabled. Current USDT: " + formatAmount(usdt.amount);
+        reply += "\nSolana USDT monitoring enabled. Current USDT: " + formatAmount(usdt.amount);
       } catch (error) {
-        reply += "\\nUSDT setup pending; native SOL monitoring is active. Error: " + (error?.message || "unknown RPC error");
+        reply += "\nUSDT setup pending; native SOL monitoring is active. Error: " + (error?.message || "unknown RPC error");
         console.error("Automatic USDT setup failed", error?.message || error);
       }
     }
@@ -291,9 +291,9 @@ async function scanSolUsdtTransactions(env) {
           if (deltaRaw !== 0n) {
             const delta = Number(deltaRaw) / 1e6;
             const direction = delta > 0 ? "INCOMING USDT" : "OUTGOING USDT";
-            const message = direction + "\\nWallet: " + wallet.label +
-              "\\nAmount: " + (delta > 0 ? "+" : "") + formatAmount(delta) + " USDT" +
-              "\\nTransaction: https://solscan.io/tx/" + item.signature;
+            const message = direction + "\nWallet: " + wallet.label +
+              "\nAmount: " + (delta > 0 ? "+" : "") + formatAmount(delta) + " USDT" +
+              "\nTransaction: https://solscan.io/tx/" + item.signature;
             await sendTelegram(env, env.TELEGRAM_USER_ID, message);
           }
         }
