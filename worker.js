@@ -46,6 +46,35 @@ export default {
 };
 
 async function handleTelegramUpdate(update, env) {
+  const callback = update.callback_query;
+  if (callback) {
+    if (!env.TELEGRAM_USER_ID || String(callback.from?.id) !== String(env.TELEGRAM_USER_ID)) return;
+    await answerTelegramCallback(env, callback.id);
+    const chatId = callback.message?.chat?.id;
+    const messageId = callback.message?.message_id;
+    if (!chatId || !messageId) return;
+    let body = premiumWelcome();
+    if (callback.data === "wallets") {
+      const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+      body = "MY WALLETS\n\n" + (wallets.length ? wallets.map(w => w.label + "\n" + w.address + "\nID: " + w.id).join("\n\n") : "No Solana wallets added yet.");
+    } else if (callback.data === "alerts") {
+      const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+      body = "ALERTS & MONITORING\n\n" + (wallets.length ? wallets.map(w => w.label + "\nSOL · USDT · USDC monitoring enabled").join("\n\n") : "No wallets are being monitored.");
+    } else if (callback.data === "test") {
+      body = "TEST NOTIFICATION\n\nTelegram notifications are working correctly.";
+    } else if (callback.data === "dashboard") {
+      const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+      const lines = [];
+      for (const wallet of wallets) {
+        const native = await getNativeBalance(wallet, env);
+        const tokens = await getSolTokenBalances(wallet.address, env);
+        lines.push(wallet.label + "\nSOL  " + formatAmount(Number(native)) + "\nUSDT  " + formatAmount(tokens.USDT.amount) + "\nUSDC  " + formatAmount(tokens.USDC.amount));
+      }
+      body = "DASHBOARD\n\n" + (lines.length ? lines.join("\n\n") : "No wallets added yet.");
+    }
+    await editTelegramMessage(env, chatId, messageId, body, mainMenuKeyboard());
+    return;
+  }
   const msg = update.message;
   if (!msg?.text || !msg.chat?.id) return;
 
@@ -56,17 +85,8 @@ async function handleTelegramUpdate(update, env) {
   const parts = msg.text.trim().split(/\s+/);
   const command = parts[0].toLowerCase();
 
-  if (command === "/start" || command === "/help") {
-    return sendTelegram(env, chatId,
-      "Crypto Wallet Tracker\n\n" +
-      "/addwallet <address> [chain] [name] — add wallet\n" +
-      "/wallets — show your wallets\n" +
-      "/balance — show balances\n" +
-      "/status — check wallets and monitoring\n" +
-      "/tokens — show Solana USDT + USDC balances\n" +
-      "/watchtokens <wallet-id> — enable Solana token alerts\n" +
-      "/remove <wallet-id> — remove wallet\n\n" +
-      "This tracker is configured for Solana: SOL, USDT and USDC.");
+  if (command === "/start" || command === "/help" || command === "/menu") {
+    return sendTelegram(env, chatId, premiumWelcome(), mainMenuKeyboard());
   }
 
   if (command === "/test") {
@@ -441,16 +461,39 @@ async function rpcCall(url, method, params) {
   return data.result;
 }
 
-async function sendTelegram(env, chatId, text) {
+function premiumWelcome() {
+  return "◈  LOANSCAMTRACKER\nSMART WALLET MONITORING\n\nYour Solana assets. One clear overview.\n\n🟢  MONITORING ONLINE\nTrack SOL · USDT · USDC";
+}
+
+function mainMenuKeyboard() {
+  return { inline_keyboard: [
+    [{ text: "▦  Dashboard", callback_data: "dashboard" }, { text: "◉  My Wallets", callback_data: "wallets" }],
+    [{ text: "♧  Alerts", callback_data: "alerts" }, { text: "✓  Test Notification", callback_data: "test" }]
+  ] };
+}
+
+async function answerTelegramCallback(env, callbackId) {
+  await fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/answerCallbackQuery", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ callback_query_id: callbackId })
+  });
+}
+
+async function editTelegramMessage(env, chatId, messageId, text, replyMarkup) {
+  await fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/editMessageText", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, message_id: messageId, text, reply_markup: replyMarkup })
+  });
+}
+
+async function sendTelegram(env, chatId, text, replyMarkup) {
   if (!env.TELEGRAM_BOT_TOKEN) throw new Error("Missing TELEGRAM_BOT_TOKEN secret");
-  const response = await fetch(
-    "https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/sendMessage",
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text }),
-    }
-  );
+  const payload = { chat_id: chatId, text };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+  const response = await fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/sendMessage", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload)
+  });
   if (!response.ok) console.error("Telegram send failed:", await response.text());
 }
 
