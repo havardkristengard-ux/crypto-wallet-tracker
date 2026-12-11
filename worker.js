@@ -36,7 +36,7 @@ export default {
   },
 
   async scheduled(controller, env, ctx) {
-    ctx.waitUntil(Promise.all([checkAllWallets(env), checkSolUsdt(env), scanSolUsdtTransactions(env)]));
+    ctx.waitUntil(Promise.all([checkAllWallets(env), scanSolUsdtTransactions(env)]));
   },
 };
 
@@ -84,8 +84,7 @@ async function handleTelegramUpdate(update, env) {
       try {
         const usdt = await getSolUsdtBalance(address, env);
         await env.CRYPTO_TRACKER_KV.put("usdt:" + id, usdt.raw);
-        const signatures = await getSolSignatures(address, env, 1);
-        if (signatures.length) await env.CRYPTO_TRACKER_KV.put("usdt-sig:" + id, signatures[0].signature);
+        await initializeSolUsdtCursors(record, env);
         reply += "\nSolana USDT monitoring enabled. Current USDT: " + formatAmount(usdt.amount);
       } catch (error) {
         reply += "\nUSDT setup pending; native SOL monitoring is active. Error: " + (error?.message || "unknown RPC error");
@@ -148,8 +147,7 @@ async function handleTelegramUpdate(update, env) {
     try {
       const balance = await getSolUsdtBalance(wallet.address, env);
       await env.CRYPTO_TRACKER_KV.put("usdt:" + wallet.id, balance.raw);
-      const signatures = await getSolSignatures(wallet.address, env, 1);
-      if (signatures.length) await env.CRYPTO_TRACKER_KV.put("usdt-sig:" + wallet.id, signatures[0].signature);
+      await initializeSolUsdtCursors(wallet, env);
       return sendTelegram(env, chatId, "USDT monitoring enabled for " + wallet.label + "\nCurrent balance: " + formatAmount(balance.amount) + " USDT\nTransaction alerts are active from now.");
     } catch (error) {
       console.error("USDT setup failed", error?.message || error);
@@ -249,57 +247,77 @@ async function getSolUsdtBalance(address, env) {
   return { raw: rawString, amount: Number(rawString) / 1e6 };
 }
 
-async function checkSolUsdt(env) {
-  const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
-  for (const wallet of wallets) {
-    const key = "usdt:" + wallet.id;
-    const previous = await env.CRYPTO_TRACKER_KV.get(key);
-    if (previous === null) continue;
-    try {
-      const current = await getSolUsdtBalance(wallet.address, env);
-      await env.CRYPTO_TRACKER_KV.put(key, current.raw);
-
-    } catch (error) { console.error("Solana USDT scan failed", wallet.id, error?.message || error); }
-  }
+async function getSolUsdtTokenAccounts(address, env) {
+  const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+  const mint = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
+  const result = await rpcCall(rpc, "getTokenAccountsByOwner", [address, { mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
+  return (result.value || []).map(item => item.pubkey);
 }
+
 async function getSolSignatures(address, env, limit = 50) {
   const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
   return await rpcCall(rpc, "getSignaturesForAddress", [address, { limit }, { commitment: "confirmed" }]);
+}
+
+async function initializeSolUsdtCursors(wallet, env) {
+  const tokenAccounts = await getSolUsdtTokenAccounts(wallet.address, env);
+  const addresses = [wallet.address, ...tokenAccounts];
+  for (const address of addresses) {
+    const key = "usdt-sig:" + wallet.id + ":" + address;
+    const signatures = await getSolSignatures(address, env, 1);
+    if (signatures.length) await env.CRYPTO_TRACKER_KV.put(key, signatures[0].signature);
+    else await env.CRYPTO_TRACKER_KV.put(key, "NONE");
+  }
 }
 
 async function scanSolUsdtTransactions(env) {
   const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
   const mint = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
   for (const wallet of wallets) {
-    const cursorKey = "usdt-sig:" + wallet.id;
-    let cursor = await env.CRYPTO_TRACKER_KV.get(cursorKey);
-    if (cursor === null) continue; // Monitoring must be explicitly initialized first.
     try {
-      const signatures = await getSolSignatures(wallet.address, env, 50);
-      const unseen = [];
-      for (const item of signatures) {
-        if (item.signature === cursor) break;
-        if (!item.err) unseen.push(item);
-      }
-      for (const item of unseen.reverse()) {
-        const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
-        const tx = await rpcCall(rpc, "getTransaction", [item.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]);
-        if (tx?.meta) {
-          const before = sumOwnedMint(tx.meta.preTokenBalances, wallet.address, mint);
-          const after = sumOwnedMint(tx.meta.postTokenBalances, wallet.address, mint);
-          const deltaRaw = after - before;
-          if (deltaRaw !== 0n) {
-            const delta = Number(deltaRaw) / 1e6;
-            const direction = delta > 0 ? "INCOMING USDT" : "OUTGOING USDT";
-            const message = direction + "\nWallet: " + wallet.label +
-              "\nAmount: " + (delta > 0 ? "+" : "") + formatAmount(delta) + " USDT" +
-              "\nTransaction: https://solscan.io/tx/" + item.signature;
-            await sendTelegram(env, env.TELEGRAM_USER_ID, message);
-          }
+      const tokenAccounts = await getSolUsdtTokenAccounts(wallet.address, env);
+      const addresses = [wallet.address, ...tokenAccounts];
+      for (const address of addresses) {
+        const cursorKey = "usdt-sig:" + wallet.id + ":" + address;
+        let cursor = await env.CRYPTO_TRACKER_KV.get(cursorKey);
+        const signatures = await getSolSignatures(address, env, 50);
+        if (cursor === null) {
+          if (signatures.length) await env.CRYPTO_TRACKER_KV.put(cursorKey, signatures[0].signature);
+          else await env.CRYPTO_TRACKER_KV.put(cursorKey, "NONE");
+          continue;
         }
-        await env.CRYPTO_TRACKER_KV.put(cursorKey, item.signature);
+        if (cursor === "NONE") {
+          if (signatures.length) await env.CRYPTO_TRACKER_KV.put(cursorKey, signatures[0].signature);
+          continue;
+        }
+        const unseen = [];
+        for (const item of signatures) {
+          if (item.signature === cursor) break;
+          unseen.push(item);
+        }
+        for (const item of unseen.reverse()) {
+          if (!item.err) {
+            const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+            const tx = await rpcCall(rpc, "getTransaction", [item.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]);
+            if (tx?.meta) {
+              const before = sumOwnedMint(tx.meta.preTokenBalances, wallet.address, mint);
+              const after = sumOwnedMint(tx.meta.postTokenBalances, wallet.address, mint);
+              const deltaRaw = after - before;
+              const dedupeKey = "usdt-tx:" + wallet.id + ":" + item.signature;
+              if (deltaRaw !== 0n && !(await env.CRYPTO_TRACKER_KV.get(dedupeKey))) {
+                const delta = Number(deltaRaw) / 1e6;
+                const direction = delta > 0 ? "INCOMING USDT" : "OUTGOING USDT";
+                const message = direction + "\nWallet: " + wallet.label +
+                  "\nAmount: " + (delta > 0 ? "+" : "") + formatAmount(delta) + " USDT" +
+                  "\nTransaction: https://solscan.io/tx/" + item.signature;
+                await sendTelegram(env, env.TELEGRAM_USER_ID, message);
+                await env.CRYPTO_TRACKER_KV.put(dedupeKey, "1");
+              }
+            }
+          }
+          await env.CRYPTO_TRACKER_KV.put(cursorKey, item.signature);
+        }
       }
-      // Refresh the balance snapshot independently of transaction alerts.
       const balance = await getSolUsdtBalance(wallet.address, env);
       await env.CRYPTO_TRACKER_KV.put("usdt:" + wallet.id, balance.raw);
     } catch (error) {
