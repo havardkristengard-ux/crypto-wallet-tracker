@@ -1,0 +1,213 @@
+/**
+ * Crypto Wallet Tracker — Cloudflare Worker
+ * Native balance-change alerts for public wallet addresses.
+ * Supported: Ethereum, BNB Smart Chain, TRON, Bitcoin, Solana.
+ *
+ * Worker secrets:
+ *   TELEGRAM_BOT_TOKEN
+ *   TELEGRAM_USER_ID
+ *
+ * KV binding: CRYPTO_TRACKER_KV
+ * Optional RPC overrides: ETH_RPC_URL, BSC_RPC_URL, TRON_API_URL, SOL_RPC_URL
+ */
+const CHAINS = {
+  eth: { name: "Ethereum", symbol: "ETH" },
+  bsc: { name: "BNB Smart Chain", symbol: "BNB" },
+  tron: { name: "TRON", symbol: "TRX" },
+  btc: { name: "Bitcoin", symbol: "BTC" },
+  sol: { name: "Solana", symbol: "SOL" },
+};
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/health") {
+      return Response.json({ ok: true, service: "crypto-wallet-tracker" });
+    }
+
+    if (url.pathname === "/telegram" && request.method === "POST") {
+      const update = await request.json();
+      await handleTelegramUpdate(update, env);
+      return new Response("ok");
+    }
+
+    return new Response("Crypto Wallet Tracker is running.", { status: 200 });
+  },
+
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(checkAllWallets(env));
+  },
+};
+
+async function handleTelegramUpdate(update, env) {
+  const msg = update.message;
+  if (!msg?.text || !msg.chat?.id) return;
+
+  // Only the configured Telegram user can control this bot.
+  if (!env.TELEGRAM_USER_ID || String(msg.from?.id) !== String(env.TELEGRAM_USER_ID)) return;
+
+  const chatId = msg.chat.id;
+  const parts = msg.text.trim().split(/\s+/);
+  const command = parts[0].toLowerCase();
+
+  if (command === "/start" || command === "/help") {
+    return sendTelegram(env, chatId,
+      "Crypto Wallet Tracker\n\n" +
+      "/add <chain> <address> [label]\n" +
+      "Chains: eth, bsc, tron, btc, sol\n" +
+      "/list — show tracked wallets\n" +
+      "/remove <id> — stop tracking\n\n" +
+      "This version monitors native-coin balance changes only.");
+  }
+
+  if (command === "/add") {
+    if (parts.length < 3 || !CHAINS[parts[1].toLowerCase()]) {
+      return sendTelegram(env, chatId, "Usage: /add <eth|bsc|tron|btc|sol> <address> [label]");
+    }
+
+    const chain = parts[1].toLowerCase();
+    const address = parts[2];
+    if (!validAddress(chain, address)) {
+      return sendTelegram(env, chatId, "Address format does not look valid for that network.");
+    }
+
+    const id = crypto.randomUUID().slice(0, 8);
+    const label = parts.slice(3).join(" ") || address.slice(0, 10);
+    const record = { id, chain, address, label, createdAt: new Date().toISOString() };
+    await env.CRYPTO_TRACKER_KV.put("wallet:" + id, JSON.stringify(record));
+    return sendTelegram(env, chatId,
+      `Added ${label} (${CHAINS[chain].name}). Its current balance will be saved on the next scan.`);
+  }
+
+  if (command === "/list") {
+    const wallets = await getWallets(env);
+    if (!wallets.length) {
+      return sendTelegram(env, chatId, "No wallets added yet. Use /add <chain> <address> [label].");
+    }
+    return sendTelegram(env, chatId,
+      wallets.map(w => `${w.id} — ${w.label} (${w.chain})\n${w.address}`).join("\n\n"));
+  }
+
+  if (command === "/remove") {
+    if (!parts[1]) return sendTelegram(env, chatId, "Usage: /remove <id>");
+    const key = "wallet:" + parts[1];
+    if (!(await env.CRYPTO_TRACKER_KV.get(key))) {
+      return sendTelegram(env, chatId, "Wallet ID not found.");
+    }
+    await env.CRYPTO_TRACKER_KV.delete(key);
+    await env.CRYPTO_TRACKER_KV.delete("balance:" + parts[1]);
+    return sendTelegram(env, chatId, "Wallet removed.");
+  }
+
+  return sendTelegram(env, chatId, "Unknown command. Send /help.");
+}
+
+function validAddress(chain, address) {
+  if (chain === "eth" || chain === "bsc") return /^0x[a-fA-F0-9]{40}$/.test(address);
+  if (chain === "btc") return /^(bc1[ac-hj-np-z02-9]{11,71}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})$/.test(address);
+  if (chain === "tron") return /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(address);
+  if (chain === "sol") return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address);
+  return false;
+}
+
+async function getWallets(env) {
+  const listing = await env.CRYPTO_TRACKER_KV.list({ prefix: "wallet:" });
+  const wallets = [];
+  for (const key of listing.keys) {
+    const value = await env.CRYPTO_TRACKER_KV.get(key.name);
+    if (value) wallets.push(JSON.parse(value));
+  }
+  return wallets;
+}
+
+async function checkAllWallets(env) {
+  const wallets = await getWallets(env);
+  for (const wallet of wallets) {
+    try {
+      const balance = await getNativeBalance(wallet, env);
+      if (balance === null) continue;
+
+      const key = "balance:" + wallet.id;
+      const previous = await env.CRYPTO_TRACKER_KV.get(key);
+      await env.CRYPTO_TRACKER_KV.put(key, balance);
+
+      // First scan establishes a baseline; subsequent scans notify on change.
+      if (previous !== null && previous !== balance) {
+        const delta = Number(balance) - Number(previous);
+        const direction = delta > 0 ? "INCREASE" : "DECREASE";
+        await sendTelegram(env, env.TELEGRAM_USER_ID,
+          `${direction}: ${wallet.label}\n${delta > 0 ? "+" : ""}${formatAmount(delta)} ${CHAINS[wallet.chain].symbol}\nNew balance: ${formatAmount(Number(balance))} ${CHAINS[wallet.chain].symbol}`);
+      }
+    } catch (error) {
+      console.error("Scan failed for", wallet.id, error?.message || error);
+    }
+  }
+}
+
+async function getNativeBalance(wallet, env) {
+  const { chain, address } = wallet;
+
+  if (chain === "eth" || chain === "bsc") {
+    const rpc = chain === "eth"
+      ? (env.ETH_RPC_URL || "https://ethereum-rpc.publicnode.com")
+      : (env.BSC_RPC_URL || "https://bsc-rpc.publicnode.com");
+    const hex = await rpcCall(rpc, "eth_getBalance", [address, "latest"]);
+    return (Number(BigInt(hex)) / 1e18).toString();
+  }
+
+  if (chain === "tron") {
+    const base = env.TRON_API_URL || "https://api.trongrid.io";
+    const response = await fetch(base + "/v1/accounts/" + address);
+    if (!response.ok) throw new Error("TRON API HTTP " + response.status);
+    const data = await response.json();
+    return (Number(data.data?.[0]?.balance ?? 0) / 1e6).toString();
+  }
+
+  if (chain === "btc") {
+    const response = await fetch("https://mempool.space/api/address/" + address);
+    if (!response.ok) throw new Error("Bitcoin API HTTP " + response.status);
+    const data = await response.json();
+    const sats =
+      data.chain_stats.funded_txo_sum - data.chain_stats.spent_txo_sum +
+      data.mempool_stats.funded_txo_sum - data.mempool_stats.spent_txo_sum;
+    return (sats / 1e8).toString();
+  }
+
+  if (chain === "sol") {
+    const rpc = env.SOL_RPC_URL || "https://api.mainnet-beta.solana.com";
+    const result = await rpcCall(rpc, "getBalance", [address, { commitment: "confirmed" }]);
+    return (Number(result.value) / 1e9).toString();
+  }
+
+  return null;
+}
+
+async function rpcCall(url, method, params) {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  if (!response.ok) throw new Error("RPC HTTP " + response.status);
+  const data = await response.json();
+  if (data.error) throw new Error(data.error.message || "RPC error");
+  return data.result;
+}
+
+async function sendTelegram(env, chatId, text) {
+  if (!env.TELEGRAM_BOT_TOKEN) throw new Error("Missing TELEGRAM_BOT_TOKEN secret");
+  const response = await fetch(
+    "https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/sendMessage",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, text }),
+    }
+  );
+  if (!response.ok) console.error("Telegram send failed:", await response.text());
+}
+
+function formatAmount(value) {
+  return Number(value).toLocaleString("en-US", { maximumFractionDigits: 8 });
+}
