@@ -54,25 +54,27 @@ async function handleTelegramUpdate(update, env) {
     const messageId = callback.message?.message_id;
     if (!chatId || !messageId) return;
     let body = premiumWelcome();
-    if (callback.data === "wallets") {
+    if (callback.data === "home") {
+      body = premiumWelcome();
+    } else if (callback.data === "wallets") {
       const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
-      body = "MY WALLETS\n\n" + (wallets.length ? wallets.map(w => w.label + "\n" + w.address + "\nID: " + w.id).join("\n\n") : "No Solana wallets added yet.");
+      body = "◉  MY WALLETS\\n\\n" + (wallets.length ? wallets.map(w => "▰  " + w.label + "\\n" + w.address + "\\nWallet ID: " + w.id).join("\\n\\n") : "No Solana wallets added yet.\\n\\nUse /addwallet to add your first wallet.");
     } else if (callback.data === "alerts") {
       const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
-      body = "ALERTS & MONITORING\n\n" + (wallets.length ? wallets.map(w => w.label + "\nSOL · USDT · USDC monitoring enabled").join("\n\n") : "No wallets are being monitored.");
+      body = "◈  ALERTS & MONITORING\\n\\n" + (wallets.length ? wallets.map(w => "●  " + w.label + "\\nSOL  ·  USDT  ·  USDC\\nMonitoring enabled").join("\\n\\n") : "No wallets are being monitored.");
     } else if (callback.data === "test") {
-      body = "TEST NOTIFICATION\n\nTelegram notifications are working correctly.";
+      body = "✓  TEST NOTIFICATION\\n\\nTelegram notifications are working correctly.\\n\\nYour alert channel is ready.";
     } else if (callback.data === "dashboard") {
       const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
       const lines = [];
       for (const wallet of wallets) {
         const native = await getNativeBalance(wallet, env);
         const tokens = await getSolTokenBalances(wallet.address, env);
-        lines.push(wallet.label + "\nSOL  " + formatAmount(Number(native)) + "\nUSDT  " + formatAmount(tokens.USDT.amount) + "\nUSDC  " + formatAmount(tokens.USDC.amount));
+        lines.push("▰  " + wallet.label + "\\n\\n◎  SOL       " + formatAmount(Number(native)) + "\\n₮  USDT    " + formatAmount(tokens.USDT.amount) + "\\n◉  USDC    " + formatAmount(tokens.USDC.amount));
       }
-      body = "DASHBOARD\n\n" + (lines.length ? lines.join("\n\n") : "No wallets added yet.");
+      body = "▦  PORTFOLIO DASHBOARD\\n\\n" + (lines.length ? lines.join("\\n\\n────────────\\n\\n") : "No wallets added yet.\\n\\nUse /addwallet to get started.");
     }
-    await editTelegramMessage(env, chatId, messageId, body, mainMenuKeyboard());
+    await editTelegramMessage(env, chatId, messageId, body, submenuKeyboard());
     return;
   }
   const msg = update.message;
@@ -289,7 +291,7 @@ async function checkAllWallets(env) {
         const delta = Number(balance) - Number(previous);
         const direction = delta > 0 ? "INCREASE" : "DECREASE";
         await sendTelegram(env, env.TELEGRAM_USER_ID,
-          `${direction}: ${wallet.label}\n${delta > 0 ? "+" : ""}${formatAmount(delta)} ${CHAINS[wallet.chain].symbol}\nNew balance: ${formatAmount(Number(balance))} ${CHAINS[wallet.chain].symbol}`);
+          `${delta > 0 ? "↗  INCOMING" : "↘  OUTGOING"} SOL\n\nWallet\n${wallet.label}\n\nAmount\n${delta > 0 ? "+" : ""}${formatAmount(delta)} SOL\n\nNew balance\n${formatAmount(Number(balance))} SOL\n\nNetwork\nSolana`);
       }
     } catch (error) {
       console.error("Scan failed for", wallet.id, error?.message || error);
@@ -381,9 +383,11 @@ async function scanSolTokenTransactions(env) {
                 const delta = Number(deltaRaw) / (10 ** token.decimals);
                 const direction = delta > 0 ? "INCOMING " : "OUTGOING ";
                 await sendTelegram(env, env.TELEGRAM_USER_ID,
-                  direction + symbol + "\nWallet: " + wallet.label +
-                  "\nAmount: " + (delta > 0 ? "+" : "") + formatAmount(delta) + " " + symbol +
-                  "\nTransaction: https://solscan.io/tx/" + item.signature);
+                  (delta > 0 ? "↗  INCOMING " : "↘  OUTGOING ") + symbol +
+                  "\\n\\nWallet\\n" + wallet.label +
+                  "\\n\\nAmount\\n" + (delta > 0 ? "+" : "") + formatAmount(delta) + " " + symbol +
+                  "\\n\\nNetwork\\nSolana" +
+                  "\\n\\nView transaction\\nhttps://solscan.io/tx/" + item.signature);
                 await env.CRYPTO_TRACKER_KV.put(dedupeKey, "1");
               }
             }
@@ -462,13 +466,20 @@ async function rpcCall(url, method, params) {
 }
 
 function premiumWelcome() {
-  return "◈  LOANSCAMTRACKER\nSMART WALLET MONITORING\n\nYour Solana assets. One clear overview.\n\n🟢  MONITORING ONLINE\nTrack SOL · USDT · USDC";
+  return "◈  LOANSCAMTRACKER\\nSMART WALLET MONITORING\\n\\nYour Solana assets. One clear overview.\\n\\n●  SYSTEM ONLINE\\nAssets monitored: SOL · USDT · USDC";
 }
 
 function mainMenuKeyboard() {
   return { inline_keyboard: [
     [{ text: "▦  Dashboard", callback_data: "dashboard" }, { text: "◉  My Wallets", callback_data: "wallets" }],
-    [{ text: "♧  Alerts", callback_data: "alerts" }, { text: "✓  Test Notification", callback_data: "test" }]
+    [{ text: "◇  Alerts & Monitoring", callback_data: "alerts" }],
+    [{ text: "✓  Test Notification", callback_data: "test" }]
+  ] };
+}
+
+function submenuKeyboard() {
+  return { inline_keyboard: [
+    [{ text: "⌂  Main Menu", callback_data: "home" }]
   ] };
 }
 
