@@ -52,8 +52,17 @@ export default {
             sol: native, usdt: tokens.USDT.amount, usdc: tokens.USDC.amount
           });
         }
+        const market = await getMarketPrices(env);
+        const totals = data.reduce((sum, wallet) => ({
+          sol: sum.sol + Number(wallet.sol || 0),
+          usdt: sum.usdt + Number(wallet.usdt || 0),
+          usdc: sum.usdc + Number(wallet.usdc || 0)
+        }), { sol: 0, usdt: 0, usdc: 0 });
+        const portfolioUsd = market.prices
+          ? totals.sol * market.prices.sol + totals.usdt * market.prices.usdt + totals.usdc * market.prices.usdc
+          : null;
         const notificationsEnabled = (await env.CRYPTO_TRACKER_KV.get("notifications:" + user.id)) !== "off";
-        return Response.json({ ok: true, wallets: data, notificationsEnabled });
+        return Response.json({ ok: true, wallets: data, notificationsEnabled, marketPrices: market.prices, marketSource: market.source, marketUpdatedAt: market.updatedAt, portfolioUsd });
       } catch (error) {
         console.error("Mini App dashboard error", error?.message || error);
         return Response.json({ error: "Unable to load dashboard" }, { status: 500 });
@@ -230,14 +239,13 @@ async function loadDashboard(){
   const cards=currentWallets.map(w=>walletMarkup(w,false)).join("");
   dashboardEl.innerHTML=cards||'<div class="empty">No wallets added yet. Open Wallets to add one.</div>';
   managedEl.innerHTML=currentWallets.map(w=>walletMarkup(w,true)).join("")||'<div class="empty">No wallets tracked yet.</div>';
-  document.getElementById("portfolioUsd").textContent="Checking market value…";
-  try{
-   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),5000);
-   const p=await fetch("https://api.coingecko.com/api/v3/simple/price?ids=solana,tether,usd-coin&vs_currencies=usd",{signal:controller.signal});clearTimeout(timer);
-   if(!p.ok)throw new Error("Price lookup unavailable");const prices=await p.json();
-   const value=sol*(prices.solana&&prices.solana.usd||0)+usdt*(prices.tether&&prices.tether.usd||1)+usdc*(prices["usd-coin"]&&prices["usd-coin"].usd||1);
-   document.getElementById("portfolioUsd").textContent="$"+value.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});document.getElementById("portfolioHint").textContent="Estimated live market value";
-  }catch(_){document.getElementById("portfolioUsd").textContent="USD value unavailable";document.getElementById("portfolioHint").textContent="Token balances are available below.";}
+  if(data.portfolioUsd!==null && Number.isFinite(Number(data.portfolioUsd))){
+   document.getElementById("portfolioUsd").textContent="$"+Number(data.portfolioUsd).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
+   document.getElementById("portfolioHint").textContent="Estimated value · "+(data.marketSource||"Market price");
+  }else{
+   document.getElementById("portfolioUsd").textContent="USD value unavailable";
+   document.getElementById("portfolioHint").textContent="Live price providers are temporarily unavailable.";
+  }
  }catch(e){const message=esc(e.message||"Unable to load wallet data.");dashboardEl.innerHTML='<div class="error">'+message+'</div>';managedEl.innerHTML='<div class="error">'+message+'</div>';document.getElementById("portfolioUsd").textContent="Unavailable";document.getElementById("portfolioHint").textContent="Wallet service connection failed.";}
 }
 async function addWallet(){const address=document.getElementById("newAddress").value.trim(),label=document.getElementById("newLabel").value.trim(),msg=document.getElementById("addMessage");msg.textContent="Adding wallet…";try{const result=await api("/api/manage",{action:"add",address:address,label:label});document.getElementById("newAddress").value="";document.getElementById("newLabel").value="";msg.textContent=result.warnings&&result.warnings.length?"Wallet added. "+result.warnings.join(" "):"Wallet added and monitoring initialized.";await loadDashboard();}catch(e){msg.textContent=e.message;}}
@@ -627,6 +635,52 @@ function sumOwnedMint(entries, owner, mint) {
     }
   }
   return total;
+}
+
+async function getMarketPrices(env) {
+  const cacheKey = "market-prices:sol-usdt-usdc";
+  const now = Date.now();
+  const cachedRaw = await env.CRYPTO_TRACKER_KV.get(cacheKey);
+  let cached = null;
+  try { cached = cachedRaw ? JSON.parse(cachedRaw) : null; } catch {}
+  if (cached && now - cached.updatedAt < 60000) {
+    return { prices: cached.prices, source: cached.source + " (cached)", updatedAt: cached.updatedAt };
+  }
+
+  const requestJson = async (url) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const response = await fetch(url, { signal: controller.signal, headers: { "accept": "application/json" } });
+      if (!response.ok) throw new Error("Price provider HTTP " + response.status);
+      return await response.json();
+    } finally { clearTimeout(timer); }
+  };
+
+  try {
+    const data = await requestJson("https://api.coingecko.com/api/v3/simple/price?ids=solana,tether,usd-coin&vs_currencies=usd");
+    const prices = { sol: Number(data.solana?.usd), usdt: Number(data.tether?.usd), usdc: Number(data["usd-coin"]?.usd) };
+    if (Object.values(prices).every(value => Number.isFinite(value) && value > 0)) {
+      const result = { prices, source: "CoinGecko", updatedAt: now };
+      await env.CRYPTO_TRACKER_KV.put(cacheKey, JSON.stringify(result), { expirationTtl: 86400 });
+      return result;
+    }
+  } catch (error) { console.warn("CoinGecko price lookup failed", error?.message || error); }
+
+  try {
+    const data = await requestJson("https://api.binance.com/api/v3/ticker/price?symbol=SOLUSDT");
+    const sol = Number(data.price);
+    if (Number.isFinite(sol) && sol > 0) {
+      const result = { prices: { sol, usdt: 1, usdc: 1 }, source: "Binance SOL/USDT + USD stablecoin peg", updatedAt: now };
+      await env.CRYPTO_TRACKER_KV.put(cacheKey, JSON.stringify(result), { expirationTtl: 86400 });
+      return result;
+    }
+  } catch (error) { console.warn("Binance price lookup failed", error?.message || error); }
+
+  if (cached?.prices && Number.isFinite(cached.prices.sol)) {
+    return { prices: cached.prices, source: cached.source + " (stale cache)", updatedAt: cached.updatedAt };
+  }
+  return { prices: null, source: "unavailable", updatedAt: null };
 }
 
 async function getNativeBalance(wallet, env) {
