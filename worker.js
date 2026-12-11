@@ -65,7 +65,6 @@ export default {
                 wallet.externalConfidence = "unknown";
               }
               }
-              }
               wallet.identityCheckedAt = Date.now();
               await env.CRYPTO_TRACKER_KV.put("wallet:" + wallet.id, JSON.stringify(wallet));
             } catch (error) { console.warn("Existing wallet identity lookup failed", wallet.id, error?.message || error); }
