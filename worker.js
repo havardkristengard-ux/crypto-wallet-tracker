@@ -43,7 +43,7 @@ export default {
         const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
         const data = [];
         for (const wallet of wallets) {
-          if (env.SOLSCAN_API_KEY && !wallet.userLabel && (!wallet.identityCheckedAt || Date.now() - wallet.identityCheckedAt > 86400000)) {
+          if (!wallet.userLabel && (!wallet.identityCheckedAt || Date.now() - wallet.identityCheckedAt > 86400000)) {
             try {
               const metadata = await lookupSolscanWallet(wallet.address, env);
               if (metadata) {
@@ -105,7 +105,7 @@ export default {
           const allowedCategories = ["unknown","exchange","casino","defi","payment","personal","other"];
           const selectedCategory = allowedCategories.includes(category) ? category : "unknown";
           const record = { id, chain: "sol", address: address.trim(), label: (label || address.trim().slice(0, 8) + "…").trim().slice(0, 40), userLabel: (label || "").trim().slice(0, 40), category: selectedCategory, identification: selectedCategory === "unknown" ? "unverified" : "manual", createdAt: new Date().toISOString() };
-          if (env.SOLSCAN_API_KEY && selectedCategory === "unknown") {
+          if (selectedCategory === "unknown") {
             try {
               const metadata = await lookupSolscanWallet(record.address, env);
               if (metadata) {
@@ -861,6 +861,39 @@ async function lookupSolscanWallet(address, env) {
   };
 }
 
+async function lookupOpenSolanaLabel(address, env) {
+  const key = "open-solana-labels:v1";
+  let csv = await env.CRYPTO_TRACKER_KV.get(key);
+  if (!csv) {
+    const response = await fetch("https://raw.githubusercontent.com/prettydeath/wallet-attribution/main/data/solana.csv");
+    if (!response.ok) throw new Error("Public label source HTTP " + response.status);
+    csv = await response.text();
+    if (!csv.startsWith("address,network,entity,label,")) throw new Error("Public label source format changed");
+    await env.CRYPTO_TRACKER_KV.put(key, csv, { expirationTtl: 21600 });
+  }
+  const lines = csv.split(/\r?\n/);
+  const headers = lines.shift().split(",");
+  const ix = Object.fromEntries(headers.map((v, i) => [v, i]));
+  for (const line of lines) {
+    const f = line.split(",");
+    if (f[ix.address] !== address || f[ix.network] !== "solana" || f[ix.confidence] !== "high") continue;
+    if (!["official", "onchain-event"].includes(f[ix.method])) continue;
+    if (!["exchange", "sanctioned", "frozen"].includes(f[ix.category])) continue;
+    return { label: f[ix.label] || f[ix.entity] || f[ix.category], category: f[ix.category], tags: (f[ix.tags] || "").split(";").filter(Boolean), source: f[ix.source] || "", sourceUrl: f[ix.source_url] || "" };
+  }
+  return null;
+}
+
+function applyOpenSolanaLabel(wallet, label) {
+  wallet.externalLabel = label.label;
+  wallet.externalTags = label.tags;
+  wallet.externalType = label.category;
+  wallet.externalSource = label.source;
+  wallet.externalSourceUrl = label.sourceUrl;
+  wallet.identification = "open_labels";
+  if (label.category === "exchange") wallet.category = "exchange";
+  if (!wallet.userLabel) wallet.label = label.label.slice(0, 40);
+}
 function normalizeSolscanTags(value) {
   if (Array.isArray(value)) return value.map(tag => String(tag)).filter(Boolean);
   if (typeof value === "string") return value.split(/[,;|]/).map(tag => tag.trim()).filter(Boolean);
