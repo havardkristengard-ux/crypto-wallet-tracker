@@ -18,11 +18,10 @@ const CHAINS = {
   sol: { name: "Solana", symbol: "SOL" },
 };
 
-const ETH_TOKENS = {
-  USDT: { address: "0xdAC17F958D2ee523a2206206994597C13D831ec7", decimals: 6 },
-  USDC: { address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", decimals: 6 },
+const SOL_TOKENS = {
+  USDT: { mint: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", decimals: 6 },
+  USDC: { mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", decimals: 6 },
 };
-const ERC20_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
 export default {
   async fetch(request, env) {
@@ -42,7 +41,7 @@ export default {
   },
 
   async scheduled(controller, env, ctx) {
-    ctx.waitUntil(Promise.all([checkAllWallets(env), scanSolUsdtTransactions(env), scanEthTokenTransactions(env)]));
+    ctx.waitUntil(Promise.all([checkAllWallets(env), scanSolTokenTransactions(env)]));
   },
 };
 
@@ -64,9 +63,10 @@ async function handleTelegramUpdate(update, env) {
       "/wallets — show your wallets\n" +
       "/balance — show balances\n" +
       "/status — check wallets and monitoring\n" +
-      "/usdt — show Solana USDT balances\n" +
+      "/tokens — show Solana USDT + USDC balances\n" +
+      "/watchtokens <wallet-id> — enable Solana token alerts\n" +
       "/remove <wallet-id> — remove wallet\n\n" +
-      "Supported: SOL, BTC, TRON, ETH and BNB. USDT on Solana can be enabled with /watchusdt <wallet-id>.");
+      "This tracker is configured for Solana: SOL, USDT and USDC.");
   }
 
   if (command === "/addwallet") {
@@ -98,15 +98,6 @@ async function handleTelegramUpdate(update, env) {
         console.error("Automatic USDT setup failed", error?.message || error);
       }
     }
-    if (chain === "eth") {
-      try {
-        const balances = await initializeEthTokenMonitoring(record, env);
-        reply += "\nEthereum USDT + USDC monitoring enabled. USDT: " + formatAmount(balances.USDT) + ", USDC: " + formatAmount(balances.USDC);
-      } catch (error) {
-        reply += "\nEthereum token setup pending. Use /watchtokens " + id + ". Error: " + (error?.message || "RPC error");
-        console.error("Automatic Ethereum token setup failed", error?.message || error);
-      }
-    }
     return sendTelegram(env, chatId, reply);
   }
 
@@ -130,39 +121,26 @@ async function handleTelegramUpdate(update, env) {
   }
 
   if (command === "/status") {
-    const wallets = await getWallets(env);
-    if (!wallets.length) return sendTelegram(env, chatId, "No wallets registered yet. Use /addwallet <address>.");
+    const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+    if (!wallets.length) return sendTelegram(env, chatId, "No Solana wallets registered. Add one with /addwallet <address> sol.");
     const lines = [];
     for (const wallet of wallets) {
       let nativeStatus = "Native balance monitoring: active";
-      let tokenStatus = wallet.chain === "sol" ? "Solana USDT monitoring: not enabled" : "Token monitoring: not available for this wallet";
+      let tokenStatus = "Solana USDT + USDC monitoring: not enabled";
       try {
         const native = await getNativeBalance(wallet, env);
         nativeStatus = native === null ? "Native balance: unavailable" : "Native balance: " + formatAmount(Number(native)) + " " + CHAINS[wallet.chain].symbol;
       } catch (error) {
         nativeStatus = "Native balance: error (" + (error?.message || "unknown") + ")";
       }
-      if (wallet.chain === "sol") {
-        const baseline = await env.CRYPTO_TRACKER_KV.get("usdt:" + wallet.id);
-        if (baseline !== null) {
-          try {
-            const usdt = await getSolUsdtBalance(wallet.address, env);
-            const cursor = await env.CRYPTO_TRACKER_KV.get("usdt-sig:" + wallet.id + ":" + wallet.address);
-            tokenStatus = "USDT: " + formatAmount(usdt.amount) + " (monitoring " + (cursor !== null ? "initialized" : "not initialized") + ")";
-          } catch (error) {
-            tokenStatus = "USDT: lookup error (" + (error?.message || "unknown") + ")";
-          }
-        }
-      } else if (wallet.chain === "eth") {
-        const cursor = await env.CRYPTO_TRACKER_KV.get("erc20-block:" + wallet.id);
-        if (cursor !== null) {
-          try {
-            const balances = await getEthTokenBalances(wallet.address, env);
-            tokenStatus = "USDT: " + formatAmount(balances.USDT) + " | USDC: " + formatAmount(balances.USDC) + " (monitoring initialized)";
-          } catch (error) {
-            tokenStatus = "Ethereum token lookup error (" + (error?.message || "unknown") + ")";
-          }
-        } else tokenStatus = "Ethereum USDT + USDC: not initialized";
+      try {
+        const balances = await getSolTokenBalances(wallet.address, env);
+        const usdtCursor = await env.CRYPTO_TRACKER_KV.get("soltok-sig:" + wallet.id + ":USDT:" + wallet.address);
+        const usdcCursor = await env.CRYPTO_TRACKER_KV.get("soltok-sig:" + wallet.id + ":USDC:" + wallet.address);
+        tokenStatus = "USDT: " + formatAmount(balances.USDT.amount) + " (" + (usdtCursor !== null ? "initialized" : "not initialized") + ")" +
+          "\nUSDC: " + formatAmount(balances.USDC.amount) + " (" + (usdcCursor !== null ? "initialized" : "not initialized") + ")";
+      } catch (error) {
+        tokenStatus = "Token lookup error (" + (error?.message || "unknown") + ")";
       }
       lines.push(wallet.label + " (" + wallet.chain + ")\\nID: " + wallet.id + "\\n" + nativeStatus + "\\n" + tokenStatus);
     }
@@ -198,46 +176,35 @@ async function handleTelegramUpdate(update, env) {
 
   if (command === "/watchtokens") {
     if (!parts[1]) return sendTelegram(env, chatId, "Usage: /watchtokens <wallet-id>");
-    const wallet = (await getWallets(env)).find(w => w.id === parts[1] && w.chain === "eth");
-    if (!wallet) return sendTelegram(env, chatId, "Ethereum wallet ID not found. Use /wallets.");
-    try {
-      const balances = await initializeEthTokenMonitoring(wallet, env);
-      return sendTelegram(env, chatId, "Ethereum USDT + USDC monitoring enabled for " + wallet.label +
-        "\nUSDT: " + formatAmount(balances.USDT) + "\nUSDC: " + formatAmount(balances.USDC) +
-        "\nTransaction alerts are active from now.");
-    } catch (error) {
-      console.error("Ethereum token setup failed", error?.message || error);
-      return sendTelegram(env, chatId, "Could not initialize Ethereum token monitoring: " + (error?.message || "unknown RPC error"));
-    }
-  }
-
-  if (command === "/watchusdt") {
-    if (!parts[1]) return sendTelegram(env, chatId, "Usage: /watchusdt <wallet-id>");
     const wallet = (await getWallets(env)).find(w => w.id === parts[1] && w.chain === "sol");
-    if (!wallet) return sendTelegram(env, chatId, "Solana wallet ID not found. Use /list.");
+    if (!wallet) return sendTelegram(env, chatId, "Solana wallet ID not found. Use /wallets.");
     try {
-      const balance = await getSolUsdtBalance(wallet.address, env);
-      await env.CRYPTO_TRACKER_KV.put("usdt:" + wallet.id, balance.raw);
-      await initializeSolUsdtCursors(wallet, env);
-      return sendTelegram(env, chatId, "USDT monitoring enabled for " + wallet.label + "\nCurrent balance: " + formatAmount(balance.amount) + " USDT\nTransaction alerts are active from now.");
+      const balances = await getSolTokenBalances(wallet.address, env);
+      await saveSolTokenBaselines(wallet, balances, env);
+      await initializeSolTokenCursors(wallet, env);
+      return sendTelegram(env, chatId, "Solana token monitoring enabled for " + wallet.label +
+        "\nUSDT: " + formatAmount(balances.USDT.amount) +
+        "\nUSDC: " + formatAmount(balances.USDC.amount) +
+        "\nSOL monitoring is active too. Token alerts start from now.");
     } catch (error) {
-      console.error("USDT setup failed", error?.message || error);
-      return sendTelegram(env, chatId, "Could not read Solana USDT balance: " + (error?.message || "unknown error"));
+      console.error("Solana token setup failed", error?.message || error);
+      return sendTelegram(env, chatId, "Could not initialize Solana USDT + USDC monitoring: " + (error?.message || "unknown RPC error"));
     }
   }
 
-  if (command === "/usdt") {
+  if (command === "/tokens" || command === "/usdt") {
     const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
     const tracked = [];
     for (const wallet of wallets) {
-      const baseline = await env.CRYPTO_TRACKER_KV.get("usdt:" + wallet.id);
-      if (baseline === null) continue;
       try {
-        const balance = await getSolUsdtBalance(wallet.address, env);
-        tracked.push(wallet.label + "\n" + formatAmount(balance.amount) + " USDT\nWallet ID: " + wallet.id);
-      } catch (error) { tracked.push(wallet.label + ": lookup failed"); }
+        const balances = await getSolTokenBalances(wallet.address, env);
+        tracked.push(wallet.label + "\nSOL: " + formatAmount(Number(await getNativeBalance(wallet, env))) +
+          "\nUSDT: " + formatAmount(balances.USDT.amount) +
+          "\nUSDC: " + formatAmount(balances.USDC.amount) +
+          "\nWallet ID: " + wallet.id);
+      } catch (error) { tracked.push(wallet.label + ": lookup failed (" + (error?.message || "unknown") + ")"); }
     }
-    return sendTelegram(env, chatId, tracked.length ? tracked.join("\n\n") : "No Solana USDT wallets tracked. Use /watchusdt <wallet-id>.");
+    return sendTelegram(env, chatId, tracked.length ? tracked.join("\n\n") : "No Solana wallets registered.");
   }
 
   if (command === "/wallets" || command === "/list") {
@@ -282,7 +249,7 @@ async function getWallets(env) {
 }
 
 async function checkAllWallets(env) {
-  const wallets = await getWallets(env);
+  const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
   for (const wallet of wallets) {
     try {
       const balance = await getNativeBalance(wallet, env);
@@ -305,122 +272,29 @@ async function checkAllWallets(env) {
   }
 }
 
-function ethAddressTopic(address) {
-  return "0x" + address.toLowerCase().replace(/^0x/, "").padStart(64, "0");
-}
-
-const ETH_RPC_FALLBACKS = [
-  "https://ethereum-rpc.publicnode.com",
-  "https://eth.llamarpc.com",
-  "https://1rpc.io/eth"
-];
-
-function getEthRpcUrls(env) {
-  return [...new Set([env.ETH_RPC_URL, ...ETH_RPC_FALLBACKS].filter(Boolean))];
-}
-
-async function ethRpcCall(env, method, params) {
-  let lastError;
-  for (const rpc of getEthRpcUrls(env)) {
-    try {
-      return await rpcCall(rpc, method, params);
-    } catch (error) {
-      lastError = error;
-      console.warn("Ethereum RPC endpoint failed", rpc, method, error?.message || error);
-    }
-  }
-  throw new Error("All Ethereum RPC endpoints failed: " + (lastError?.message || "unknown RPC error"));
-}
-
-async function getEthBlockNumber(env) {
-  return Number(BigInt(await ethRpcCall(env, "eth_blockNumber", [])));
-}
-
-async function getEthTokenBalances(address, env) {
-  const data = "0x70a08231" + address.toLowerCase().replace(/^0x/, "").padStart(64, "0");
-  const balances = {};
-  for (const [symbol, token] of Object.entries(ETH_TOKENS)) {
-    const result = await ethRpcCall(env, "eth_call", [{ to: token.address, data }, "latest"]);
-    const raw = BigInt(result || "0x0");
-    balances[symbol] = Number(raw) / (10 ** token.decimals);
-    balances[symbol + "Raw"] = raw.toString();
-  }
-  return balances;
-}
-
-async function initializeEthTokenMonitoring(wallet, env) {
-  const balances = await getEthTokenBalances(wallet.address, env);
-  const block = await getEthBlockNumber(env);
-  await env.CRYPTO_TRACKER_KV.put("erc20-block:" + wallet.id, String(block));
-  for (const symbol of Object.keys(ETH_TOKENS)) {
-    await env.CRYPTO_TRACKER_KV.put("erc20:" + wallet.id + ":" + symbol, balances[symbol + "Raw"]);
-  }
-  return balances;
-}
-
-async function scanEthTokenTransactions(env) {
-  const wallets = (await getWallets(env)).filter(w => w.chain === "eth");
-  for (const wallet of wallets) {
-    try {
-      const cursorKey = "erc20-block:" + wallet.id;
-      let cursor = await env.CRYPTO_TRACKER_KV.get(cursorKey);
-      if (cursor === null) {
-        await initializeEthTokenMonitoring(wallet, env);
-        continue;
-      }
-      const latest = await getEthBlockNumber(env);
-      const fromBlock = Number(cursor) + 1;
-      if (fromBlock > latest) continue;
-      const toBlock = Math.min(latest, fromBlock + 1999);
-      const walletTopic = ethAddressTopic(wallet.address);
-      for (const [symbol, token] of Object.entries(ETH_TOKENS)) {
-        const filters = [
-          { fromBlock: "0x" + fromBlock.toString(16), toBlock: "0x" + toBlock.toString(16), address: token.address, topics: [ERC20_TRANSFER_TOPIC, null, walletTopic] },
-          { fromBlock: "0x" + fromBlock.toString(16), toBlock: "0x" + toBlock.toString(16), address: token.address, topics: [ERC20_TRANSFER_TOPIC, walletTopic] }
-        ];
-        for (let i = 0; i < filters.length; i++) {
-          const logs = await ethRpcCall(env, "eth_getLogs", [filters[i]]);
-          for (const log of logs || []) {
-            const dedupeKey = "erc20-tx:" + wallet.id + ":" + log.transactionHash + ":" + log.logIndex;
-            if (await env.CRYPTO_TRACKER_KV.get(dedupeKey)) continue;
-            const raw = BigInt(log.data || "0x0");
-            if (raw === 0n) continue;
-            const amount = Number(raw) / (10 ** token.decimals);
-            const direction = i === 0 ? "INCOMING" : "OUTGOING";
-            await sendTelegram(env, env.TELEGRAM_USER_ID,
-              direction + " " + symbol + "\nWallet: " + wallet.label +
-              "\nAmount: " + formatAmount(amount) + " " + symbol +
-              "\nTransaction: https://etherscan.io/tx/" + log.transactionHash);
-            await env.CRYPTO_TRACKER_KV.put(dedupeKey, "1");
-          }
-        }
-        const balances = await getEthTokenBalances(wallet.address, env);
-        await env.CRYPTO_TRACKER_KV.put("erc20:" + wallet.id + ":" + symbol, balances[symbol + "Raw"]);
-      }
-      await env.CRYPTO_TRACKER_KV.put(cursorKey, String(toBlock));
-    } catch (error) {
-      console.error("Ethereum token scan failed", wallet.id, error?.message || error);
-    }
-  }
-}
-
-async function getSolUsdtBalance(address, env) {
+async function getSolTokenBalance(address, token, env) {
   const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
-  const mint = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
-  const result = await rpcCall(rpc, "getTokenAccountsByOwner", [address, { mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
+  const result = await rpcCall(rpc, "getTokenAccountsByOwner", [address, { mint: token.mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
   let raw = 0n;
   for (const account of (result.value || [])) {
     const amount = account.account?.data?.parsed?.info?.tokenAmount?.amount;
     if (amount) raw += BigInt(amount);
   }
   const rawString = raw.toString();
-  return { raw: rawString, amount: Number(rawString) / 1e6 };
+  return { raw: rawString, amount: Number(rawString) / (10 ** token.decimals) };
 }
 
-async function getSolUsdtTokenAccounts(address, env) {
+async function getSolTokenBalances(address, env) {
+  const balances = {};
+  for (const [symbol, token] of Object.entries(SOL_TOKENS)) {
+    balances[symbol] = await getSolTokenBalance(address, token, env);
+  }
+  return balances;
+}
+
+async function getSolTokenAccounts(address, token, env) {
   const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
-  const mint = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
-  const result = await rpcCall(rpc, "getTokenAccountsByOwner", [address, { mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
+  const result = await rpcCall(rpc, "getTokenAccountsByOwner", [address, { mint: token.mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
   return (result.value || []).map(item => item.pubkey);
 }
 
@@ -429,69 +303,71 @@ async function getSolSignatures(address, env, limit = 50) {
   return await rpcCall(rpc, "getSignaturesForAddress", [address, { limit, commitment: "confirmed" }]);
 }
 
-async function initializeSolUsdtCursors(wallet, env) {
-  const tokenAccounts = await getSolUsdtTokenAccounts(wallet.address, env);
-  const addresses = [wallet.address, ...tokenAccounts];
-  for (const address of addresses) {
-    const key = "usdt-sig:" + wallet.id + ":" + address;
-    const signatures = await getSolSignatures(address, env, 1);
-    if (signatures.length) await env.CRYPTO_TRACKER_KV.put(key, signatures[0].signature);
-    else await env.CRYPTO_TRACKER_KV.put(key, "NONE");
+async function saveSolTokenBaselines(wallet, balances, env) {
+  for (const symbol of Object.keys(SOL_TOKENS)) {
+    await env.CRYPTO_TRACKER_KV.put("soltok:" + wallet.id + ":" + symbol, balances[symbol].raw);
   }
 }
 
-async function scanSolUsdtTransactions(env) {
+async function initializeSolTokenCursors(wallet, env) {
+  for (const [symbol, token] of Object.entries(SOL_TOKENS)) {
+    const tokenAccounts = await getSolTokenAccounts(wallet.address, token, env);
+    for (const address of [wallet.address, ...tokenAccounts]) {
+      const key = "soltok-sig:" + wallet.id + ":" + symbol + ":" + address;
+      const signatures = await getSolSignatures(address, env, 1);
+      await env.CRYPTO_TRACKER_KV.put(key, signatures.length ? signatures[0].signature : "NONE");
+    }
+  }
+}
+
+async function scanSolTokenTransactions(env) {
   const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
-  const mint = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
   for (const wallet of wallets) {
-    try {
-      const tokenAccounts = await getSolUsdtTokenAccounts(wallet.address, env);
-      const addresses = [wallet.address, ...tokenAccounts];
-      for (const address of addresses) {
-        const cursorKey = "usdt-sig:" + wallet.id + ":" + address;
-        let cursor = await env.CRYPTO_TRACKER_KV.get(cursorKey);
-        const signatures = await getSolSignatures(address, env, 50);
-        if (cursor === null) {
-          if (signatures.length) await env.CRYPTO_TRACKER_KV.put(cursorKey, signatures[0].signature);
-          else await env.CRYPTO_TRACKER_KV.put(cursorKey, "NONE");
-          continue;
-        }
-        if (cursor === "NONE") {
-          if (signatures.length) await env.CRYPTO_TRACKER_KV.put(cursorKey, signatures[0].signature);
-          continue;
-        }
-        const unseen = [];
-        for (const item of signatures) {
-          if (item.signature === cursor) break;
-          unseen.push(item);
-        }
-        for (const item of unseen.reverse()) {
-          if (!item.err) {
+    for (const [symbol, token] of Object.entries(SOL_TOKENS)) {
+      try {
+        const tokenAccounts = await getSolTokenAccounts(wallet.address, token, env);
+        const addresses = [wallet.address, ...tokenAccounts];
+        for (const address of addresses) {
+          const cursorKey = "soltok-sig:" + wallet.id + ":" + symbol + ":" + address;
+          const cursor = await env.CRYPTO_TRACKER_KV.get(cursorKey);
+          const signatures = await getSolSignatures(address, env, 50);
+          if (cursor === null || cursor === "NONE") {
+            if (signatures.length) await env.CRYPTO_TRACKER_KV.put(cursorKey, signatures[0].signature);
+            else await env.CRYPTO_TRACKER_KV.put(cursorKey, "NONE");
+            continue;
+          }
+          const unseen = [];
+          for (const item of signatures) {
+            if (item.signature === cursor) break;
+            unseen.push(item);
+          }
+          for (const item of unseen.reverse()) {
+            if (item.err) continue;
             const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
             const tx = await rpcCall(rpc, "getTransaction", [item.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]);
             if (tx?.meta) {
-              const before = sumOwnedMint(tx.meta.preTokenBalances, wallet.address, mint);
-              const after = sumOwnedMint(tx.meta.postTokenBalances, wallet.address, mint);
+              const before = sumOwnedMint(tx.meta.preTokenBalances, wallet.address, token.mint);
+              const after = sumOwnedMint(tx.meta.postTokenBalances, wallet.address, token.mint);
               const deltaRaw = after - before;
-              const dedupeKey = "usdt-tx:" + wallet.id + ":" + item.signature;
+              const dedupeKey = "soltok-tx:" + wallet.id + ":" + item.signature;
               if (deltaRaw !== 0n && !(await env.CRYPTO_TRACKER_KV.get(dedupeKey))) {
-                const delta = Number(deltaRaw) / 1e6;
-                const direction = delta > 0 ? "INCOMING USDT" : "OUTGOING USDT";
-                const message = direction + "\nWallet: " + wallet.label +
-                  "\nAmount: " + (delta > 0 ? "+" : "") + formatAmount(delta) + " USDT" +
-                  "\nTransaction: https://solscan.io/tx/" + item.signature;
-                await sendTelegram(env, env.TELEGRAM_USER_ID, message);
+                const delta = Number(deltaRaw) / (10 ** token.decimals);
+                const direction = delta > 0 ? "INCOMING " : "OUTGOING ";
+                await sendTelegram(env, env.TELEGRAM_USER_ID,
+                  direction + symbol + "\nWallet: " + wallet.label +
+                  "\nAmount: " + (delta > 0 ? "+" : "") + formatAmount(delta) + " " + symbol +
+                  "\nTransaction: https://solscan.io/tx/" + item.signature);
                 await env.CRYPTO_TRACKER_KV.put(dedupeKey, "1");
               }
             }
           }
-          await env.CRYPTO_TRACKER_KV.put(cursorKey, item.signature);
+          if (signatures.length) await env.CRYPTO_TRACKER_KV.put(cursorKey, signatures[0].signature);
         }
+        const balances = await getSolTokenBalances(wallet.address, env);
+        await saveSolTokenBaselines(wallet, balances, env);
+      } catch (error) {
+        console.error("Solana " + symbol + " transaction scan failed", wallet.id, error?.message || error);
       }
-      const balance = await getSolUsdtBalance(wallet.address, env);
-      await env.CRYPTO_TRACKER_KV.put("usdt:" + wallet.id, balance.raw);
-    } catch (error) {
-      console.error("Solana USDT transaction scan failed", wallet.id, error?.message || error);
     }
   }
 }
