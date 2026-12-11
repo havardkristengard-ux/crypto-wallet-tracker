@@ -138,36 +138,49 @@ export default {
         const wallets = (await getWallets(env)).filter(w => w.chain === "sol" && (!walletId || w.id === walletId));
         const activity = [];
         const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+        const cutoff = Math.floor(Date.now() / 1000) - 20 * 24 * 60 * 60;
+        const signatureMap = new Map();
         for (const wallet of wallets) {
-          const signatures = await getSolSignatures(wallet.address, env, 15);
-          for (const item of signatures.slice(0, 8)) {
-            if (item.err) continue;
-            const tx = await rpcCall(rpc, "getTransaction", [item.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]);
-            if (!tx?.meta) continue;
-            const keys = tx.transaction?.message?.accountKeys || [];
-            const ownerIndex = keys.findIndex(k => (typeof k === "string" ? k : k.pubkey) === wallet.address);
-            let deltaSol = 0;
-            if (ownerIndex >= 0) deltaSol = ((tx.meta.postBalances?.[ownerIndex] || 0) - (tx.meta.preBalances?.[ownerIndex] || 0)) / 1e9;
-            let tokenDelta = 0;
-            let tokenSymbol = "";
-            for (const symbol of Object.keys(SOL_TOKENS)) {
-              const before = sumOwnedMint(tx.meta.preTokenBalances, wallet.address, SOL_TOKENS[symbol].mint);
-              const after = sumOwnedMint(tx.meta.postTokenBalances, wallet.address, SOL_TOKENS[symbol].mint);
-              const change = Number(after - before) / (10 ** SOL_TOKENS[symbol].decimals);
-              if (change !== 0) { tokenDelta = change; tokenSymbol = symbol; break; }
+          const addresses = new Set([wallet.address]);
+          for (const token of Object.values(SOL_TOKENS)) {
+            try { for (const tokenAccount of await getSolTokenAccounts(wallet.address, token, env)) addresses.add(tokenAccount); }
+            catch (error) { console.warn("Token account lookup failed", wallet.id, error?.message || error); }
+          }
+          for (const address of addresses) {
+            let before;
+            for (let page = 0; page < 5; page++) {
+              const config = { limit: 100, commitment: "confirmed" };
+              if (before) config.before = before;
+              const batch = await rpcCall(rpc, "getSignaturesForAddress", [address, config]);
+              if (!batch.length) break;
+              let olderThanWindow = false;
+              for (const item of batch) {
+                if (item.blockTime && item.blockTime < cutoff) { olderThanWindow = true; continue; }
+                if (!item.err) signatureMap.set(item.signature, { ...item, wallet });
+              }
+              before = batch[batch.length - 1].signature;
+              if (olderThanWindow || batch.length < 100) break;
             }
-            const delta = tokenSymbol ? tokenDelta : deltaSol;
-            if (delta === 0) continue;
-            activity.push({
-              wallet: wallet.label, walletId: wallet.id, signature: item.signature,
-              timestamp: item.blockTime || null, amount: Math.abs(delta),
-              symbol: tokenSymbol || "SOL", direction: delta > 0 ? "incoming" : "outgoing",
-              url: "https://solscan.io/tx/" + item.signature
-            });
           }
         }
-        activity.sort((a,b) => (b.timestamp || 0) - (a.timestamp || 0));
-        return Response.json({ ok: true, activity: activity.slice(0, 100) });
+        const ordered = [...signatureMap.values()].sort((a,b)=>(b.blockTime||0)-(a.blockTime||0)).slice(0,300);
+        for (const item of ordered) {
+          const wallet = item.wallet;
+          const tx = await rpcCall(rpc, "getTransaction", [item.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]);
+          if (!tx?.meta) continue;
+          const keys = tx.transaction?.message?.accountKeys || [];
+          const ownerIndex = keys.findIndex(k => (typeof k === "string" ? k : k.pubkey) === wallet.address);
+          let delta = ownerIndex >= 0 ? ((tx.meta.postBalances?.[ownerIndex] || 0) - (tx.meta.preBalances?.[ownerIndex] || 0)) / 1e9 : 0;
+          let symbol = "SOL";
+          for (const tokenSymbol of Object.keys(SOL_TOKENS)) {
+            const token = SOL_TOKENS[tokenSymbol];
+            const change = Number(sumOwnedMint(tx.meta.postTokenBalances, wallet.address, token.mint) - sumOwnedMint(tx.meta.preTokenBalances, wallet.address, token.mint)) / (10 ** token.decimals);
+            if (change !== 0) { delta = change; symbol = tokenSymbol; break; }
+          }
+          if (delta !== 0) activity.push({ wallet: wallet.label, walletId: wallet.id, signature: item.signature, timestamp: item.blockTime || null, amount: Math.abs(delta), symbol, direction: delta > 0 ? "incoming" : "outgoing", url: "https://solscan.io/tx/" + item.signature });
+        }
+        activity.sort((a,b)=>(b.timestamp||0)-(a.timestamp||0));
+        return Response.json({ ok: true, activity, windowDays: 20, truncated: signatureMap.size > 300 });
       } catch (error) {
         console.error("Mini App activity error", error?.message || error);
         return Response.json({ error: "Unable to load transactions." }, { status: 500 });
