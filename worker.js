@@ -45,6 +45,9 @@ export default {
         for (const wallet of wallets) {
           if (!wallet.userLabel && (!wallet.identityCheckedAt || Date.now() - wallet.identityCheckedAt > 86400000)) {
             try {
+              const openLabel = await lookupOpenSolanaLabel(wallet.address, env);
+              if (openLabel) applyOpenSolanaLabel(wallet, openLabel);
+              if (!openLabel && env.SOLSCAN_API_KEY) {
               const metadata = await lookupSolscanWallet(wallet.address, env);
               if (metadata) {
                 wallet.externalLabel = metadata.account_label || "";
@@ -58,6 +61,7 @@ export default {
                 if (inferred !== "unknown") wallet.category = inferred;
               } else {
                 wallet.identification = "no_metadata";
+              }
               }
               wallet.identityCheckedAt = Date.now();
               await env.CRYPTO_TRACKER_KV.put("wallet:" + wallet.id, JSON.stringify(wallet));
@@ -107,6 +111,9 @@ export default {
           const record = { id, chain: "sol", address: address.trim(), label: (label || address.trim().slice(0, 8) + "…").trim().slice(0, 40), userLabel: (label || "").trim().slice(0, 40), category: selectedCategory, identification: selectedCategory === "unknown" ? "unverified" : "manual", createdAt: new Date().toISOString() };
           if (selectedCategory === "unknown") {
             try {
+              const openLabel = await lookupOpenSolanaLabel(record.address, env);
+              if (openLabel) applyOpenSolanaLabel(record, openLabel);
+              if (!openLabel && env.SOLSCAN_API_KEY) {
               const metadata = await lookupSolscanWallet(record.address, env);
               if (metadata) {
                 record.externalLabel = metadata.account_label || "";
@@ -122,12 +129,13 @@ export default {
               } else {
                 record.identification = "no_metadata";
               }
+              }
               record.identityCheckedAt = Date.now();
             } catch (error) { console.warn("Solscan wallet identification failed", error?.message || error); }
           }
           await env.CRYPTO_TRACKER_KV.put("wallet:" + id, JSON.stringify(record));
           const warnings = [];
-          if (!env.SOLSCAN_API_KEY && selectedCategory === "unknown") warnings.push("Automatic identification requires SOLSCAN_API_KEY (Solscan Pro API). Wallet monitoring is active.");
+
           try {
             const balances = await getSolTokenBalances(record.address, env);
             await saveSolTokenBaselines(record, balances, env);
