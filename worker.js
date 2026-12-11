@@ -677,6 +677,21 @@ async function getMarketPrices(env) {
     }
   } catch (error) { console.warn("Binance price lookup failed", error?.message || error); }
 
+  try {
+    const [solData, usdtData, usdcData] = await Promise.all([
+      requestJson("https://api.exchange.coinbase.com/products/SOL-USD/ticker"),
+      requestJson("https://api.exchange.coinbase.com/products/USDT-USD/ticker"),
+      requestJson("https://api.exchange.coinbase.com/products/USDC-USD/ticker")
+    ]);
+    const prices = { sol: Number(solData.price), usdt: Number(usdtData.price), usdc: Number(usdcData.price) };
+    if (Object.values(prices).every(value => Number.isFinite(value) && value > 0)) {
+      const result = { prices, source: "Coinbase Exchange", updatedAt: now };
+      await env.CRYPTO_TRACKER_KV.put(cacheKey, JSON.stringify(result), { expirationTtl: 86400 });
+      return result;
+    }
+    throw new Error("Coinbase returned invalid ticker prices");
+  } catch (error) { console.warn("Coinbase price lookup failed", error?.message || error); }
+
   if (cached?.prices && Number.isFinite(cached.prices.sol)) {
     return { prices: cached.prices, source: cached.source + " (stale cache)", updatedAt: cached.updatedAt };
   }
