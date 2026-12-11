@@ -48,12 +48,14 @@ export default {
               const metadata = await lookupSolscanWallet(wallet.address, env);
               if (metadata) {
                 wallet.externalLabel = metadata.account_label || "";
-                wallet.externalTags = Array.isArray(metadata.account_tags) ? metadata.account_tags : [];
+                wallet.externalTags = normalizeSolscanTags(metadata.account_tags);
                 wallet.externalDomain = metadata.account_domain || "";
-                wallet.identification = metadata.account_label ? "solscan" : "unverified";
-                wallet.category = inferWalletCategory(metadata);
+                wallet.externalType = metadata.account_type || "";
+                wallet.identification = (wallet.externalLabel || wallet.externalTags.length || wallet.externalDomain || wallet.externalType) ? "solscan" : "no_metadata";
+                const inferred = inferWalletCategory(metadata);
+                if (inferred !== "unknown") wallet.category = inferred;
               } else {
-                wallet.identification = "unverified";
+                wallet.identification = "no_metadata";
               }
               wallet.identityCheckedAt = Date.now();
               await env.CRYPTO_TRACKER_KV.put("wallet:" + wallet.id, JSON.stringify(wallet));
@@ -103,14 +105,19 @@ export default {
           if (env.SOLSCAN_API_KEY && selectedCategory === "unknown") {
             try {
               const metadata = await lookupSolscanWallet(record.address, env);
-              if (metadata?.account_label) {
-                record.externalLabel = metadata.account_label;
-                record.externalTags = Array.isArray(metadata.account_tags) ? metadata.account_tags : [];
+              if (metadata) {
+                record.externalLabel = metadata.account_label || "";
+                record.externalTags = normalizeSolscanTags(metadata.account_tags);
                 record.externalDomain = metadata.account_domain || "";
-                record.identification = "solscan";
-                if (!record.userLabel) record.label = metadata.account_label.slice(0, 40);
-                record.category = inferWalletCategory(metadata);
+                record.externalType = metadata.account_type || "";
+                record.identification = (record.externalLabel || record.externalTags.length || record.externalDomain || record.externalType) ? "solscan" : "no_metadata";
+                const inferred = inferWalletCategory(metadata);
+                if (inferred !== "unknown") record.category = inferred;
+                if (!record.userLabel && record.externalLabel) record.label = record.externalLabel.slice(0, 40);
+              } else {
+                record.identification = "no_metadata";
               }
+              record.identityCheckedAt = Date.now();
             } catch (error) { console.warn("Solscan wallet identification failed", error?.message || error); }
           }
           await env.CRYPTO_TRACKER_KV.put("wallet:" + id, JSON.stringify(record));
@@ -304,7 +311,7 @@ const fmt=n=>Number(n||0).toLocaleString("en-US",{maximumFractionDigits:8});
 function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 async function api(path,payload){const response=await fetch(path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(Object.assign({},payload||{},{initData:initData}))});let data;try{data=await response.json();}catch(_){throw new Error("Server returned an invalid response.");}if(!response.ok)throw new Error(data.error||("Request failed ("+response.status+")"));return data;}
 function walletMarkup(w,manage){return '<div class="wallet"><div class="walletrow"><button class="btn" data-wallet="'+esc(w.id)+'">'+esc(w.label)+' · Details</button>'+(manage?'<button class="btn danger" data-remove="'+esc(w.id)+'">Remove</button>':"")+'</div><div class="address">'+esc(w.address)+'</div><div class="walletbalances"><span>SOL<b>'+fmt(w.sol)+'</b></span><span>USDT<b>'+fmt(w.usdt)+'</b></span><span>USDC<b>'+fmt(w.usdc)+'</b></span></div></div>';}
-function managedWalletMarkup(w){const categoryLabels={unknown:"Unverified",exchange:"Exchange",casino:"Casino / Gambling",defi:"DeFi / Protocol",payment:"Payment Provider",personal:"Personal Wallet",other:"Other"};const source=w.identification==="solscan"?"Solscan label":w.identification==="manual"?"Manual":"Not identified";return '<div class="managed-wallet"><div class="managed-top"><div class="managed-title">'+esc(w.label)+'</div><div class="managed-actions"><button class="wallet-copy" data-copy="'+esc(w.address)+'">Copy address</button><button class="btn danger" data-remove="'+esc(w.id)+'">Remove</button></div></div><div class="managed-category">'+esc(categoryLabels[w.category||"unknown"]||"Unverified")+' · '+esc(source)+(w.externalTags&&w.externalTags.length?' · '+esc(w.externalTags.slice(0,3).join(", ")):'')+(w.externalDomain?' · '+esc(w.externalDomain):'')+'</div><div class="managed-address">'+esc(w.address)+'</div><div class="managed-balance-grid"><span>SOL<b>'+fmt(w.sol)+'</b></span><span>USDT<b>'+fmt(w.usdt)+'</b></span><span>USDC<b>'+fmt(w.usdc)+'</b></span></div><div style="margin-top:11px"><button class="btn" data-wallet="'+esc(w.id)+'">View wallet activity →</button></div></div>';}
+function managedWalletMarkup(w){const categoryLabels={unknown:"Unverified",exchange:"Exchange",casino:"Casino / Gambling",defi:"DeFi / Protocol",payment:"Payment Provider",personal:"Personal Wallet",other:"Other"};const source=w.identification==="solscan"?"Solscan data":w.identification==="manual"?"Manual":w.identification==="no_metadata"?"No Solscan metadata":"Not identified";return '<div class="managed-wallet"><div class="managed-top"><div class="managed-title">'+esc(w.label)+'</div><div class="managed-actions"><button class="wallet-copy" data-copy="'+esc(w.address)+'">Copy address</button><button class="btn danger" data-remove="'+esc(w.id)+'">Remove</button></div></div><div class="managed-category">'+esc(categoryLabels[w.category||"unknown"]||"Unverified")+' · '+esc(source)+(w.externalLabel?' · '+esc(w.externalLabel):'')+(w.externalTags&&w.externalTags.length?' · '+esc(w.externalTags.slice(0,3).join(", ")):'')+(w.externalDomain?' · '+esc(w.externalDomain):'')+(w.externalType?' · '+esc(w.externalType):'')+'</div><div class="managed-address">'+esc(w.address)+'</div><div class="managed-balance-grid"><span>SOL<b>'+fmt(w.sol)+'</b></span><span>USDT<b>'+fmt(w.usdt)+'</b></span><span>USDC<b>'+fmt(w.usdc)+'</b></span></div><div style="margin-top:11px"><button class="btn" data-wallet="'+esc(w.id)+'">View wallet activity →</button></div></div>';}
 function renderManagedWallets(){const query=document.getElementById("walletSearch").value.trim().toLowerCase();const sort=document.getElementById("walletSort").value;let list=currentWallets.filter(w=>(w.label+" "+w.address).toLowerCase().includes(query));list.sort((a,b)=>sort==="name"?a.label.localeCompare(b.label):Number(b[sort]||0)-Number(a[sort]||0));document.getElementById("walletResults").textContent=list.length+" of "+currentWallets.length+" wallets";document.getElementById("managedWallets").innerHTML=list.map(managedWalletMarkup).join("")||'<div class="empty">No wallets match your search.</div>';}
 async function loadDashboard(){
  const dashboardEl=document.getElementById("dashboardWallets"),managedEl=document.getElementById("managedWallets");
@@ -811,13 +818,27 @@ async function lookupSolscanWallet(address, env) {
     headers: { accept: "application/json", token: env.SOLSCAN_API_KEY }
   });
   if (response.status === 404) return null;
-  if (!response.ok) throw new Error("Solscan metadata HTTP " + response.status);
+  if (!response.ok) {
+    let detail = "";
+    try { const body = await response.json(); detail = body?.errors?.message || body?.message || ""; } catch {}
+    throw new Error("Solscan metadata HTTP " + response.status + (detail ? ": " + detail : ""));
+  }
   const result = await response.json();
-  return result?.success ? result.data : null;
+  if (!result?.success) {
+    const detail = result?.errors?.message || result?.message || "API returned success=false";
+    throw new Error("Solscan metadata: " + detail);
+  }
+  return result.data || null;
+}
+
+function normalizeSolscanTags(value) {
+  if (Array.isArray(value)) return value.map(tag => String(tag)).filter(Boolean);
+  if (typeof value === "string") return value.split(/[,;|]/).map(tag => tag.trim()).filter(Boolean);
+  return [];
 }
 
 function inferWalletCategory(metadata) {
-  const tags = (metadata?.account_tags || []).map(tag => String(tag).toLowerCase());
+  const tags = normalizeSolscanTags(metadata?.account_tags).map(tag => tag.toLowerCase());
   const text = tags.join(" ") + " " + String(metadata?.account_type || "").toLowerCase();
   if (/exchange|cex|centralized|custod/.test(text)) return "exchange";
   if (/gambling|casino|betting/.test(text)) return "casino";
