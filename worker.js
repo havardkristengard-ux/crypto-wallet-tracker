@@ -256,7 +256,7 @@ async function getSolUsdtTokenAccounts(address, env) {
 
 async function getSolSignatures(address, env, limit = 50) {
   const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
-  return await rpcCall(rpc, "getSignaturesForAddress", [address, { limit }, { commitment: "confirmed" }]);
+  return await rpcCall(rpc, "getSignaturesForAddress", [address, { limit, commitment: "confirmed" }]);
 }
 
 async function initializeSolUsdtCursors(wallet, env) {
