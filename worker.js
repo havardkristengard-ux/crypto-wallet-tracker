@@ -233,7 +233,7 @@ async function checkAllWallets(env) {
 }
 
 async function getSolUsdtBalance(address, env) {
-  const rpc = env.SOL_RPC_URL || "https://api.mainnet-beta.solana.com";
+  const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
   const mint = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
   const result = await rpcCall(rpc, "getTokenAccountsByOwner", [address, { mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
   let raw = 0n;
@@ -291,7 +291,7 @@ async function getNativeBalance(wallet, env) {
   }
 
   if (chain === "sol") {
-    const rpc = env.SOL_RPC_URL || "https://api.mainnet-beta.solana.com";
+    const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
     const result = await rpcCall(rpc, "getBalance", [address, { commitment: "confirmed" }]);
     return (Number(result.value) / 1e9).toString();
   }
