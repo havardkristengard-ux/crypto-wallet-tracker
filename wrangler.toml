@@ -6,5 +6,8 @@ compatibility_date = "2026-12-11"
 binding = "CRYPTO_TRACKER_KV"
 id = "a5144b346dfe49fd834ee642c24f686a"
 
+[vars]
+TELEGRAM_USER_ID = "6902387639"
+
 [triggers]
 crons = ["*/1 * * * *"]
