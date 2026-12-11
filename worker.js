@@ -86,7 +86,7 @@ async function handleTelegramUpdate(update, env) {
         await env.CRYPTO_TRACKER_KV.put("usdt:" + id, usdt.raw);
         reply += "\\nSolana USDT monitoring enabled. Current USDT: " + formatAmount(usdt.amount);
       } catch (error) {
-        reply += "\\nUSDT setup pending; native SOL monitoring is active. Error: " + (error?.message || "unknown RPC error";
+        reply += "\\nUSDT setup pending; native SOL monitoring is active. Error: " + (error?.message || "unknown RPC error");
         console.error("Automatic USDT setup failed", error?.message || error);
       }
     }
