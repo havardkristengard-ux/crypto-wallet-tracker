@@ -69,6 +69,11 @@ async function handleTelegramUpdate(update, env) {
       "This tracker is configured for Solana: SOL, USDT and USDC.");
   }
 
+  if (command === "/test") {
+    return sendTelegram(env, chatId,
+      "✅ Testvarsel fra Crypto Wallet Tracker\nTelegram-varsler fungerer som de skal.");
+  }
+
   if (command === "/addwallet") {
     if (!parts[1]) return sendTelegram(env, chatId, "Usage: /addwallet <address> [sol|btc|tron|eth|bsc] [name]");
     const address = parts[1];
