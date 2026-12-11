@@ -331,14 +331,16 @@ async function scanSolTokenTransactions(env) {
           const cursorKey = "soltok-sig:" + wallet.id + ":" + symbol + ":" + address;
           const cursor = await env.CRYPTO_TRACKER_KV.get(cursorKey);
           const signatures = await getSolSignatures(address, env, 50);
-          if (cursor === null || cursor === "NONE") {
-            if (signatures.length) await env.CRYPTO_TRACKER_KV.put(cursorKey, signatures[0].signature);
-            else await env.CRYPTO_TRACKER_KV.put(cursorKey, "NONE");
-            continue;
+          // A missing cursor or NONE means this address had no history when
+          // monitoring was enabled. If it now has signatures (for example, a
+          // newly created associated token account), inspect them so the first
+          // incoming transfer is not silently skipped.
+          if (cursor === null) {
+            await env.CRYPTO_TRACKER_KV.put(cursorKey, "NONE");
           }
           const unseen = [];
           for (const item of signatures) {
-            if (item.signature === cursor) break;
+            if (cursor && cursor !== "NONE" && item.signature === cursor) break;
             unseen.push(item);
           }
           for (const item of unseen.reverse()) {
