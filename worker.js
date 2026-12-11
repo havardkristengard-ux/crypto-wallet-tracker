@@ -72,17 +72,28 @@ export default {
           const id = crypto.randomUUID().slice(0, 8);
           const record = { id, chain: "sol", address: address.trim(), label: (label || address.trim().slice(0, 8) + "…").trim().slice(0, 40), createdAt: new Date().toISOString() };
           await env.CRYPTO_TRACKER_KV.put("wallet:" + id, JSON.stringify(record));
+          const warnings = [];
           try {
             const balances = await getSolTokenBalances(record.address, env);
             await saveSolTokenBaselines(record, balances, env);
+          } catch (error) {
+            warnings.push("Token balances will initialize on the next monitoring scan.");
+            console.error("Wallet token baseline initialization failed", error?.message || error);
+          }
+          try {
             await initializeSolTokenCursors(record, env);
+          } catch (error) {
+            warnings.push("Token transaction history will initialize on the next monitoring scan.");
+            console.error("Wallet token cursor initialization failed", error?.message || error);
+          }
+          try {
             const native = await getNativeBalance(record, env);
             await env.CRYPTO_TRACKER_KV.put("balance:" + id, native);
           } catch (error) {
-            await env.CRYPTO_TRACKER_KV.delete("wallet:" + id);
-            throw new Error("Could not initialize this wallet: " + (error?.message || "RPC error"));
+            warnings.push("Native balance will be fetched on the next monitoring scan.");
+            console.error("Wallet native balance initialization failed", error?.message || error);
           }
-          return Response.json({ ok: true, wallet: { id, label: record.label, address: record.address } });
+          return Response.json({ ok: true, wallet: { id, label: record.label, address: record.address }, warnings });
         }
         if (action === "remove") {
           const record = await env.CRYPTO_TRACKER_KV.get("wallet:" + walletId);
