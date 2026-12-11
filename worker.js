@@ -89,13 +89,13 @@ async function handleTelegramUpdate(update, env) {
     let reply = "Wallet added: " + label + " (" + CHAINS[chain].name + ")\nID: " + id;
     if (chain === "sol") {
       try {
-        const usdt = await getSolUsdtBalance(address, env);
-        await env.CRYPTO_TRACKER_KV.put("usdt:" + id, usdt.raw);
-        await initializeSolUsdtCursors(record, env);
-        reply += "\nSolana USDT monitoring enabled. Current USDT: " + formatAmount(usdt.amount);
+        const balances = await getSolTokenBalances(address, env);
+        await saveSolTokenBaselines(record, balances, env);
+        await initializeSolTokenCursors(record, env);
+        reply += "\nSolana monitoring enabled. USDT: " + formatAmount(balances.USDT.amount) + ", USDC: " + formatAmount(balances.USDC.amount);
       } catch (error) {
-        reply += "\nUSDT setup pending; native SOL monitoring is active. Error: " + (error?.message || "unknown RPC error");
-        console.error("Automatic USDT setup failed", error?.message || error);
+        reply += "\nToken setup pending; native SOL monitoring is active. Use /watchtokens " + id + " later. Error: " + (error?.message || "RPC error");
+        console.error("Automatic Solana token setup failed", error?.message || error);
       }
     }
     return sendTelegram(env, chatId, reply);
