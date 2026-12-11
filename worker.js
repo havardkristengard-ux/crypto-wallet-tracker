@@ -80,6 +80,33 @@ async function handleTelegramUpdate(update, env) {
       `Added ${label} (${CHAINS[chain].name}). Its current balance will be saved on the next scan.`);
   }
 
+  if (command === "/balance") {
+    const wallets = await getWallets(env);
+    const selected = parts[1] ? wallets.filter(w => w.id === parts[1]) : wallets;
+    if (!selected.length) {
+      return sendTelegram(env, chatId, parts[1] ? "Wallet ID not found." : "No wallets added yet. Use /add first.");
+    }
+
+    const lines = [];
+    for (const wallet of selected) {
+      try {
+        const balance = await getNativeBalance(wallet, env);
+        if (balance === null) {
+          lines.push(wallet.label + ": balance unavailable");
+          continue;
+        }
+        await env.CRYPTO_TRACKER_KV.put("balance:" + wallet.id, balance);
+        lines.push(wallet.label + " (" + wallet.chain + ")\n" +
+          formatAmount(Number(balance)) + " " + CHAINS[wallet.chain].symbol +
+          "\nID: " + wallet.id);
+      } catch (error) {
+        console.error("Balance lookup failed for", wallet.id, error?.message || error);
+        lines.push(wallet.label + ": lookup failed (" + (error?.message || "unknown error") + ")");
+      }
+    }
+    return sendTelegram(env, chatId, lines.join("\n\n"));
+  }
+
   if (command === "/list") {
     const wallets = await getWallets(env);
     if (!wallets.length) {
