@@ -52,10 +52,105 @@ export default {
             sol: native, usdt: tokens.USDT.amount, usdc: tokens.USDC.amount
           });
         }
-        return Response.json({ ok: true, wallets: data });
+        const notificationsEnabled = (await env.CRYPTO_TRACKER_KV.get("notifications:" + user.id)) !== "off";
+        return Response.json({ ok: true, wallets: data, notificationsEnabled });
       } catch (error) {
         console.error("Mini App dashboard error", error?.message || error);
         return Response.json({ error: "Unable to load dashboard" }, { status: 500 });
+      }
+    }
+
+    if (url.pathname === "/api/manage" && request.method === "POST") {
+      try {
+        const { initData, action, address, label, walletId, enabled } = await request.json();
+        const user = await validateTelegramInitData(initData, env);
+        if (!user) return Response.json({ error: "Unauthorized" }, { status: 401 });
+        if (action === "add") {
+          if (!address || !validAddress("sol", address.trim())) return Response.json({ error: "Enter a valid Solana address." }, { status: 400 });
+          const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+          if (wallets.some(w => w.address === address.trim())) return Response.json({ error: "This wallet is already being tracked." }, { status: 409 });
+          const id = crypto.randomUUID().slice(0, 8);
+          const record = { id, chain: "sol", address: address.trim(), label: (label || address.trim().slice(0, 8) + "…").trim().slice(0, 40), createdAt: new Date().toISOString() };
+          await env.CRYPTO_TRACKER_KV.put("wallet:" + id, JSON.stringify(record));
+          try {
+            const balances = await getSolTokenBalances(record.address, env);
+            await saveSolTokenBaselines(record, balances, env);
+            await initializeSolTokenCursors(record, env);
+            const native = await getNativeBalance(record, env);
+            await env.CRYPTO_TRACKER_KV.put("balance:" + id, native);
+          } catch (error) {
+            await env.CRYPTO_TRACKER_KV.delete("wallet:" + id);
+            throw new Error("Could not initialize this wallet: " + (error?.message || "RPC error"));
+          }
+          return Response.json({ ok: true, wallet: { id, label: record.label, address: record.address } });
+        }
+        if (action === "remove") {
+          const record = await env.CRYPTO_TRACKER_KV.get("wallet:" + walletId);
+          if (!record) return Response.json({ error: "Wallet not found." }, { status: 404 });
+          const wallet = JSON.parse(record);
+          if (wallet.chain !== "sol") return Response.json({ error: "Only Solana wallets can be managed here." }, { status: 400 });
+          await env.CRYPTO_TRACKER_KV.delete("wallet:" + walletId);
+          await env.CRYPTO_TRACKER_KV.delete("balance:" + walletId);
+          for (const symbol of Object.keys(SOL_TOKENS)) {
+            await env.CRYPTO_TRACKER_KV.delete("soltok:" + walletId + ":" + symbol);
+            const prefix = "soltok-sig:" + walletId + ":" + symbol + ":";
+            const keys = await env.CRYPTO_TRACKER_KV.list({ prefix });
+            for (const key of keys.keys) await env.CRYPTO_TRACKER_KV.delete(key.name);
+          }
+          return Response.json({ ok: true });
+        }
+        if (action === "notifications") {
+          await env.CRYPTO_TRACKER_KV.put("notifications:" + user.id, enabled ? "on" : "off");
+          return Response.json({ ok: true, enabled: !!enabled });
+        }
+        return Response.json({ error: "Unknown action." }, { status: 400 });
+      } catch (error) {
+        console.error("Mini App manage error", error?.message || error);
+        return Response.json({ error: error?.message || "Request failed." }, { status: 500 });
+      }
+    }
+
+    if (url.pathname === "/api/activity" && request.method === "POST") {
+      try {
+        const { initData } = await request.json();
+        const user = await validateTelegramInitData(initData, env);
+        if (!user) return Response.json({ error: "Unauthorized" }, { status: 401 });
+        const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+        const activity = [];
+        const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+        for (const wallet of wallets) {
+          const signatures = await getSolSignatures(wallet.address, env, 15);
+          for (const item of signatures.slice(0, 8)) {
+            if (item.err) continue;
+            const tx = await rpcCall(rpc, "getTransaction", [item.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]);
+            if (!tx?.meta) continue;
+            const keys = tx.transaction?.message?.accountKeys || [];
+            const ownerIndex = keys.findIndex(k => (typeof k === "string" ? k : k.pubkey) === wallet.address);
+            let deltaSol = 0;
+            if (ownerIndex >= 0) deltaSol = ((tx.meta.postBalances?.[ownerIndex] || 0) - (tx.meta.preBalances?.[ownerIndex] || 0)) / 1e9;
+            let tokenDelta = 0;
+            let tokenSymbol = "";
+            for (const symbol of Object.keys(SOL_TOKENS)) {
+              const before = sumOwnedMint(tx.meta.preTokenBalances, wallet.address, SOL_TOKENS[symbol].mint);
+              const after = sumOwnedMint(tx.meta.postTokenBalances, wallet.address, SOL_TOKENS[symbol].mint);
+              const change = Number(after - before) / (10 ** SOL_TOKENS[symbol].decimals);
+              if (change !== 0) { tokenDelta = change; tokenSymbol = symbol; break; }
+            }
+            const delta = tokenSymbol ? tokenDelta : deltaSol;
+            if (delta === 0) continue;
+            activity.push({
+              wallet: wallet.label, walletId: wallet.id, signature: item.signature,
+              timestamp: item.blockTime || null, amount: Math.abs(delta),
+              symbol: tokenSymbol || "SOL", direction: delta > 0 ? "incoming" : "outgoing",
+              url: "https://solscan.io/tx/" + item.signature
+            });
+          }
+        }
+        activity.sort((a,b) => (b.timestamp || 0) - (a.timestamp || 0));
+        return Response.json({ ok: true, activity: activity.slice(0, 30) });
+      } catch (error) {
+        console.error("Mini App activity error", error?.message || error);
+        return Response.json({ error: "Unable to load transactions." }, { status: 500 });
       }
     }
 
@@ -74,38 +169,48 @@ export default {
 };
 
 const MINI_APP_HTML = `<!doctype html>
-<html lang="en">
-<head>
+<html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <meta name="theme-color" content="#080d18"><title>LoanScamTracker</title>
 <script src="https://telegram.org/js/telegram-web-app.js?65"></script>
 <style>
-:root{color-scheme:dark;--bg:#080d18;--panel:#111c2e;--panel2:#16243a;--line:#26364d;--muted:#91a3bd;--text:#f4f7fc;--blue:#60a5fa;--green:#34d399}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:calc(env(safe-area-inset-top) + 18px) 17px calc(env(safe-area-inset-bottom) + 88px)}
-header{display:flex;align-items:center;gap:12px;margin:5px 0 26px}.logo{width:44px;height:44px;border-radius:14px;background:linear-gradient(145deg,#1e416b,#13223a);display:grid;place-items:center;color:var(--blue);font-size:23px}.brand{font-weight:750;letter-spacing:.4px;font-size:17px}.sub{font-size:10px;letter-spacing:1.6px;color:var(--muted);margin-top:4px}.status{margin-left:auto;color:var(--green);font-size:11px;font-weight:700;background:#0e2a29;padding:7px 10px;border-radius:20px}
-h1{font-size:13px;color:var(--muted);letter-spacing:1.4px;font-weight:650;margin:0 0 12px}.hero{background:linear-gradient(145deg,#172944,#101a2b);border:1px solid #263a56;border-radius:22px;padding:21px;margin-bottom:19px}.big{font-size:29px;font-weight:750;letter-spacing:-.8px;margin:9px 0}.hint{color:var(--green);font-size:12px}.assets{background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:7px 17px;margin-bottom:20px}.asset{display:flex;align-items:center;padding:14px 0;border-bottom:1px solid #202e43}.asset:last-child{border:0}.coin{width:35px;height:35px;border-radius:50%;background:#1b2c45;display:grid;place-items:center;color:var(--blue);font-weight:800;margin-right:12px}.coin.sol{color:#a5b4fc}.coin.usdt{color:#34d399}.coin.usdc{color:#60a5fa}.coinname{font-size:14px;font-weight:650}.ticker{font-size:11px;color:var(--muted);margin-top:3px}.amount{margin-left:auto;font-size:14px;font-weight:650;font-variant-numeric:tabular-nums}.sectionhead{display:flex;justify-content:space-between;align-items:center;margin:24px 0 11px}.sectionhead h2{font-size:13px;letter-spacing:1.2px;color:var(--muted);margin:0}.wallet{background:var(--panel);border:1px solid var(--line);border-radius:17px;padding:16px;margin-bottom:10px}.walletname{font-weight:700}.address{font-size:11px;color:var(--muted);margin-top:7px;word-break:break-all}.walletbalances{display:flex;gap:15px;margin-top:14px;flex-wrap:wrap}.walletbalances span{font-size:11px;color:var(--muted)}.walletbalances b{display:block;color:var(--text);font-size:12px;margin-top:4px}.empty,.loading{color:var(--muted);font-size:13px;padding:20px;text-align:center}.error{color:#fca5a5;text-align:center;font-size:13px;padding:15px}
-nav{position:fixed;bottom:0;left:0;right:0;padding:10px 12px calc(env(safe-area-inset-bottom) + 9px);background:#0d1523ed;border-top:1px solid var(--line);display:grid;grid-template-columns:repeat(4,1fr);backdrop-filter:blur(16px)}nav button{border:0;background:none;color:#8193ad;font-size:10px;padding:7px 2px}nav button.active{color:var(--blue)}nav i{display:block;font-style:normal;font-size:20px;margin-bottom:4px}
-.page{display:none}.page.active{display:block}.refresh{border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:11px;padding:8px 12px;font-size:11px}
-</style></head>
-<body>
+:root{color-scheme:dark;--bg:#080d18;--panel:#111c2e;--panel2:#172944;--line:#26364d;--muted:#91a3bd;--text:#f4f7fc;--blue:#60a5fa;--green:#34d399;--red:#fb7185}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:calc(env(safe-area-inset-top) + 17px) 16px calc(env(safe-area-inset-bottom) + 92px)}
+header{display:flex;align-items:center;gap:11px;margin:5px 0 24px}.logo{width:43px;height:43px;border-radius:14px;background:linear-gradient(145deg,#1e416b,#13223a);display:grid;place-items:center;color:var(--blue);font-size:23px}.brand{font-weight:750;font-size:17px}.sub{font-size:10px;letter-spacing:1.5px;color:var(--muted);margin-top:4px}.status{margin-left:auto;color:var(--green);font-size:10px;font-weight:700;background:#0e2a29;padding:7px 9px;border-radius:20px}
+h1{font-size:12px;color:var(--muted);letter-spacing:1.4px;font-weight:700;margin:0 0 12px}.hero{background:linear-gradient(145deg,#172944,#101a2b);border:1px solid #263a56;border-radius:21px;padding:20px;margin-bottom:20px}.big{font-size:28px;font-weight:750;letter-spacing:-.8px;margin:10px 0}.hint{color:var(--green);font-size:12px}.assets,.card{background:var(--panel);border:1px solid var(--line);border-radius:19px;padding:8px 16px;margin-bottom:15px}.asset{display:flex;align-items:center;padding:13px 0;border-bottom:1px solid #202e43}.asset:last-child{border:0}.coin{width:34px;height:34px;border-radius:50%;background:#1b2c45;display:grid;place-items:center;color:var(--blue);font-weight:800;margin-right:11px}.coin.sol{color:#a5b4fc}.coin.usdt{color:#34d399}.coin.usdc{color:#60a5fa}.coinname{font-size:13px;font-weight:650}.ticker{font-size:10px;color:var(--muted);margin-top:3px}.amount{margin-left:auto;font-size:13px;font-weight:650;font-variant-numeric:tabular-nums}.sectionhead{display:flex;justify-content:space-between;align-items:center;margin:22px 0 11px}.sectionhead h2{font-size:12px;letter-spacing:1.2px;color:var(--muted);margin:0}.btn{border:1px solid var(--line);background:#17263b;color:var(--text);border-radius:11px;padding:10px 12px;font-size:12px;font-weight:650}.btn.primary{background:#1d4b7d;border-color:#285d91}.btn.danger{background:#351b2a;border-color:#713047;color:#fda4af}.btn.full{width:100%;margin-top:10px}.wallet{background:var(--panel);border:1px solid var(--line);border-radius:17px;padding:15px;margin-bottom:10px}.walletrow{display:flex;justify-content:space-between;align-items:center;gap:8px}.walletname{font-size:14px;font-weight:700}.address{font-size:11px;color:var(--muted);margin-top:7px;word-break:break-all}.walletbalances{display:flex;gap:17px;margin-top:13px;flex-wrap:wrap}.walletbalances span{font-size:10px;color:var(--muted)}.walletbalances b{display:block;color:var(--text);font-size:12px;margin-top:4px}.empty,.loading{color:var(--muted);font-size:13px;padding:22px;text-align:center}.error{color:#fda4af;font-size:12px;padding:12px 0}.field{width:100%;background:#0c1524;border:1px solid var(--line);border-radius:12px;padding:13px;color:var(--text);font-size:14px;margin:6px 0 12px;outline:none}.field:focus{border-color:var(--blue)}label{font-size:11px;color:var(--muted);font-weight:650}.form{background:var(--panel);border:1px solid var(--line);border-radius:17px;padding:16px;margin-bottom:15px}.tx{display:flex;gap:11px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:15px;padding:13px;margin-bottom:9px;text-decoration:none;color:var(--text)}.txicon{width:35px;height:35px;border-radius:50%;display:grid;place-items:center;background:#12352f;color:var(--green);font-size:18px}.txicon.out{background:#3a1e2b;color:var(--red)}.txmain{min-width:0;flex:1}.txname{font-size:12px;font-weight:700}.txmeta{font-size:10px;color:var(--muted);margin-top:4px}.txamount{font-size:12px;font-weight:700;white-space:nowrap}.in{color:var(--green)}.out{color:var(--red)}
+.page{display:none}.page.active{display:block}nav{position:fixed;bottom:0;left:0;right:0;padding:9px 8px calc(env(safe-area-inset-bottom) + 8px);background:#0d1523ed;border-top:1px solid var(--line);display:grid;grid-template-columns:repeat(5,1fr);backdrop-filter:blur(16px)}nav button{border:0;background:none;color:#8193ad;font-size:9px;padding:6px 1px}nav button.active{color:var(--blue)}nav i{display:block;font-style:normal;font-size:19px;margin-bottom:4px}.toggle{accent-color:#60a5fa;width:19px;height:19px}.settingrow{display:flex;align-items:center;justify-content:space-between;padding:14px 0;border-bottom:1px solid #202e43}.settingrow:last-child{border:0}.muted{color:var(--muted);font-size:11px;line-height:1.5}
+</style></head><body>
 <header><div class="logo">◈</div><div><div class="brand">LoanScamTracker</div><div class="sub">SMART WALLET MONITORING</div></div><div class="status">● LIVE</div></header>
-<section id="dashboard" class="page active"><div class="hero"><h1>PORTFOLIO OVERVIEW</h1><div class="big" id="total">Loading…</div><div class="hint">● Solana monitoring active</div></div>
+<section id="dashboard" class="page active">
+<div class="hero"><h1>PORTFOLIO VALUE</h1><div class="big" id="portfolioUsd">Loading…</div><div class="hint" id="portfolioHint">Balances updating securely</div><div class="muted" id="portfolioNative" style="margin-top:9px">—</div></div>
 <h1>ASSETS</h1><div class="assets">
 <div class="asset"><div class="coin sol">S</div><div><div class="coinname">Solana</div><div class="ticker">SOL</div></div><div class="amount" id="sol">—</div></div>
 <div class="asset"><div class="coin usdt">₮</div><div><div class="coinname">Tether</div><div class="ticker">USDT</div></div><div class="amount" id="usdt">—</div></div>
 <div class="asset"><div class="coin usdc">$</div><div><div class="coinname">USD Coin</div><div class="ticker">USDC</div></div><div class="amount" id="usdc">—</div></div></div>
-<div class="sectionhead"><h2>YOUR WALLETS</h2><button class="refresh" onclick="loadData()">↻ Refresh</button></div><div id="walletCards" class="loading">Loading wallet data…</div></section>
-<section id="wallets" class="page"><div class="sectionhead"><h2>MY WALLETS</h2><button class="refresh" onclick="loadData()">↻ Refresh</button></div><div id="walletList" class="loading">Loading…</div></section>
-<section id="activity" class="page"><h1>TRANSACTIONS</h1><div class="wallet"><div class="walletname">Transaction history</div><div class="address">Detailed history is being prepared. Live balance monitoring is active for SOL, USDT and USDC.</div></div></section>
-<section id="settings" class="page"><h1>SETTINGS</h1><div class="wallet"><div class="walletname">Network</div><div class="address">Solana Mainnet</div></div><div class="wallet"><div class="walletname">Monitored assets</div><div class="address">SOL · USDT · USDC</div></div><div class="wallet"><div class="walletname">System</div><div class="address">Cloudflare Workers · Telegram</div></div></section>
-<nav><button class="active" data-page="dashboard"><i>▦</i>Home</button><button data-page="wallets"><i>◉</i>Wallets</button><button data-page="activity"><i>⇄</i>Activity</button><button data-page="settings"><i>⚙</i>Settings</button></nav>
+<div class="sectionhead"><h2>YOUR WALLETS</h2><button class="btn" onclick="loadDashboard()">↻ Refresh</button></div><div id="dashboardWallets" class="loading">Loading wallets…</div>
+</section>
+<section id="wallets" class="page"><div class="sectionhead"><h2>WALLET MANAGEMENT</h2><button class="btn" onclick="loadDashboard()">↻ Refresh</button></div>
+<div class="form"><h1>ADD SOLANA WALLET</h1><label for="newAddress">WALLET ADDRESS</label><input id="newAddress" class="field" placeholder="Paste Solana public address" autocomplete="off"><label for="newLabel">WALLET NAME (OPTIONAL)</label><input id="newLabel" class="field" placeholder="e.g. Main Wallet" maxlength="40"><button class="btn primary full" onclick="addWallet()">＋ Add Wallet</button><div id="addMessage" class="muted"></div></div>
+<div id="managedWallets" class="loading">Loading wallets…</div></section>
+<section id="activity" class="page"><div class="sectionhead"><h2>RECENT TRANSACTIONS</h2><button class="btn" onclick="loadActivity()">↻ Refresh</button></div><div class="muted" style="margin-bottom:12px">Recent detected SOL, USDT and USDC transfers across your tracked wallets.</div><div id="activityList" class="loading">Loading transactions…</div></section>
+<section id="alerts" class="page"><h1>ALERT PREFERENCES</h1><div class="card"><div class="settingrow"><div><div class="walletname">Transaction notifications</div><div class="muted">Receive incoming and outgoing transfer alerts in Telegram.</div></div><input id="notifyToggle" class="toggle" type="checkbox" checked onchange="saveNotifications()"></div><div class="muted" id="notifyStatus">Notifications are enabled.</div></div></section>
+<section id="settings" class="page"><h1>SETTINGS</h1><div class="card"><div class="settingrow"><div><div class="walletname">Network</div><div class="muted">Solana Mainnet</div></div><span class="hint">ACTIVE</span></div><div class="settingrow"><div><div class="walletname">Monitored assets</div><div class="muted">SOL · USDT · USDC</div></div></div><div class="settingrow"><div><div class="walletname">Refresh interval</div><div class="muted">60 seconds</div></div></div><div class="settingrow"><div><div class="walletname">Security</div><div class="muted">Telegram account verification</div></div><span class="hint">ON</span></div></div></section>
+<nav><button class="active" data-page="dashboard"><i>▦</i>Home</button><button data-page="wallets"><i>◉</i>Wallets</button><button data-page="activity"><i>⇄</i>Activity</button><button data-page="alerts"><i>♧</i>Alerts</button><button data-page="settings"><i>⚙</i>Settings</button></nav>
 <script>
-const tg=window.Telegram?.WebApp;tg?.ready();tg?.expand();if(tg?.setHeaderColor)tg.setHeaderColor("#080d18");if(tg?.setBackgroundColor)tg.setBackgroundColor("#080d18");
-document.querySelectorAll("nav button").forEach(b=>b.addEventListener("click",()=>{document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===b));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===b.dataset.page));}));
+const tg=window.Telegram?.WebApp;tg?.ready();tg?.expand();tg?.setHeaderColor?.("#080d18");tg?.setBackgroundColor?.("#080d18");
+const initData=tg?.initData||"";let currentWallets=[];
+document.querySelectorAll("nav button").forEach(b=>b.addEventListener("click",()=>{document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===b));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===b.dataset.page));if(b.dataset.page==="activity")loadActivity();if(b.dataset.page==="wallets")loadDashboard();}));
 const fmt=n=>Number(n||0).toLocaleString("en-US",{maximumFractionDigits:8});
-async function loadData(){const el=document.getElementById("walletCards");el.textContent="Loading wallet data…";try{const initData=tg?.initData||"";if(!initData)throw new Error("Open this app from the Telegram bot menu.");const res=await fetch("/api/dashboard",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({initData})});const data=await res.json();if(!res.ok)throw new Error(data.error||"Unable to load data");const wallets=data.wallets||[];const sum=k=>wallets.reduce((s,w)=>s+Number(w[k]||0),0);document.getElementById("sol").textContent=fmt(sum("sol"))+" SOL";document.getElementById("usdt").textContent=fmt(sum("usdt"))+" USDT";document.getElementById("usdc").textContent=fmt(sum("usdc"))+" USDC";document.getElementById("total").textContent=fmt(sum("sol"))+" SOL";const cards=wallets.map(w=>'<div class="wallet"><div class="walletname">'+esc(w.label)+'</div><div class="address">'+esc(w.address)+'</div><div class="walletbalances"><span>SOL<b>'+fmt(w.sol)+'</b></span><span>USDT<b>'+fmt(w.usdt)+'</b></span><span>USDC<b>'+fmt(w.usdc)+'</b></span></div></div>').join("");el.innerHTML=cards||'<div class="empty">No Solana wallets added yet.</div>';document.getElementById("walletList").innerHTML=cards||'<div class="empty">No wallets found.</div>';}catch(e){el.innerHTML='<div class="error">'+esc(e.message)+'</div>';document.getElementById("walletList").innerHTML='<div class="error">'+esc(e.message)+'</div>';document.getElementById("total").textContent="—";}}
-function esc(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
-loadData();setInterval(loadData,60000);
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+async function api(path,payload={}){const r=await fetch(path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...payload,initData})});const d=await r.json();if(!r.ok)throw new Error(d.error||"Request failed");return d;}
+function walletMarkup(w,manage=false){return '<div class="wallet"><div class="walletrow"><div class="walletname">'+esc(w.label)+'</div>'+(manage?'<button class="btn danger" onclick="removeWallet(\''+esc(w.id)+'\')">Remove</button>':'')+'</div><div class="address">'+esc(w.address)+'</div><div class="walletbalances"><span>SOL<b>'+fmt(w.sol)+'</b></span><span>USDT<b>'+fmt(w.usdt)+'</b></span><span>USDC<b>'+fmt(w.usdc)+'</b></span></div></div>';}
+async function loadDashboard(){const el=document.getElementById("dashboardWallets");el.textContent="Loading wallets…";try{const d=await api("/api/dashboard");currentWallets=d.wallets||[];const sum=k=>currentWallets.reduce((s,w)=>s+Number(w[k]||0),0);const sol=sum("sol"),usdt=sum("usdt"),usdc=sum("usdc");document.getElementById("sol").textContent=fmt(sol)+" SOL";document.getElementById("usdt").textContent=fmt(usdt)+" USDT";document.getElementById("usdc").textContent=fmt(usdc)+" USDC";document.getElementById("portfolioNative").textContent=fmt(sol)+" SOL  ·  "+fmt(usdt)+" USDT  ·  "+fmt(usdc)+" USDC";try{const p=await fetch("https://api.coingecko.com/api/v3/simple/price?ids=solana,tether,usd-coin&vs_currencies=usd");if(p.ok){const prices=await p.json();const value=sol*(prices.solana?.usd||0)+usdt*(prices.tether?.usd||1)+usdc*(prices["usd-coin"]?.usd||1);document.getElementById("portfolioUsd").textContent="$"+value.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});document.getElementById("portfolioHint").textContent="Estimated live market value";}else throw new Error();}catch{document.getElementById("portfolioUsd").textContent="USD value unavailable";document.getElementById("portfolioHint").textContent="Token balances are still available below.";}el.innerHTML=currentWallets.map(w=>walletMarkup(w)).join("")||'<div class="empty">No wallets added yet. Open Wallets to add one.</div>';document.getElementById("managedWallets").innerHTML=currentWallets.map(w=>walletMarkup(w,true)).join("")||'<div class="empty">No wallets tracked yet.</div>';}catch(e){el.innerHTML='<div class="error">'+esc(e.message)+'</div>';document.getElementById("managedWallets").innerHTML='<div class="error">'+esc(e.message)+'</div>';}}
+async function addWallet(){const address=document.getElementById("newAddress").value.trim(),label=document.getElementById("newLabel").value.trim(),msg=document.getElementById("addMessage");msg.textContent="Adding wallet and initializing monitoring…";try{await api("/api/manage",{action:"add",address,label});document.getElementById("newAddress").value="";document.getElementById("newLabel").value="";msg.textContent="Wallet added. Monitoring initialized.";await loadDashboard();}catch(e){msg.textContent=e.message;}}
+async function removeWallet(id){if(!confirm("Remove this wallet from tracking?"))return;try{await api("/api/manage",{action:"remove",walletId:id});await loadDashboard();}catch(e){alert(e.message);}}
+async function loadActivity(){const el=document.getElementById("activityList");el.textContent="Loading recent transactions…";try{const d=await api("/api/activity");const items=d.activity||[];el.innerHTML=items.map(t=>'<a class="tx" href="'+esc(t.url)+'" target="_blank" rel="noopener"><div class="txicon '+(t.direction==="outgoing"?"out":"")+'">'+(t.direction==="outgoing"?"↗":"↙")+'</div><div class="txmain"><div class="txname">'+esc(t.wallet)+' · '+esc(t.symbol)+'</div><div class="txmeta">'+(t.timestamp?new Date(t.timestamp*1000).toLocaleString():"Confirmed transaction")+' · View on Solscan ↗</div></div><div class="txamount '+(t.direction==="outgoing"?"out":"in")+'">'+(t.direction==="incoming"?"+":"−")+fmt(t.amount)+' '+esc(t.symbol)+'</div></a>').join("")||'<div class="empty">No recent transfers found for tracked wallets.</div>';}catch(e){el.innerHTML='<div class="error">'+esc(e.message)+'</div>';}}
+async function saveNotifications(){const enabled=document.getElementById("notifyToggle").checked;try{await api("/api/manage",{action:"notifications",enabled});document.getElementById("notifyStatus").textContent=enabled?"Notifications are enabled.":"Notifications are paused.";}catch(e){document.getElementById("notifyStatus").textContent=e.message;document.getElementById("notifyToggle").checked=!enabled;}}
+async function loadNotificationSetting(){try{const d=await api("/api/dashboard");document.getElementById("notifyToggle").checked=d.notificationsEnabled!==false;document.getElementById("notifyStatus").textContent=d.notificationsEnabled===false?"Notifications are paused.":"Notifications are enabled.";}catch{}}
+loadDashboard();loadNotificationSetting();setInterval(loadDashboard,60000);
 </script></body></html>`; 
 
 async function handleTelegramUpdate(update, env) {
@@ -351,7 +456,8 @@ async function checkAllWallets(env) {
       await env.CRYPTO_TRACKER_KV.put(key, balance);
 
       // First scan establishes a baseline; subsequent scans notify on change.
-      if (previous !== null && previous !== balance) {
+      const notificationsEnabled = (await env.CRYPTO_TRACKER_KV.get("notifications:" + env.TELEGRAM_USER_ID)) !== "off";
+      if (notificationsEnabled && previous !== null && previous !== balance) {
         const delta = Number(balance) - Number(previous);
         const direction = delta > 0 ? "INCREASE" : "DECREASE";
         await sendTelegram(env, env.TELEGRAM_USER_ID,
@@ -443,7 +549,8 @@ async function scanSolTokenTransactions(env) {
               const after = sumOwnedMint(tx.meta.postTokenBalances, wallet.address, token.mint);
               const deltaRaw = after - before;
               const dedupeKey = "soltok-tx:" + wallet.id + ":" + item.signature;
-              if (deltaRaw !== 0n && !(await env.CRYPTO_TRACKER_KV.get(dedupeKey))) {
+              const notificationsEnabled = (await env.CRYPTO_TRACKER_KV.get("notifications:" + env.TELEGRAM_USER_ID)) !== "off";
+              if (notificationsEnabled && deltaRaw !== 0n && !(await env.CRYPTO_TRACKER_KV.get(dedupeKey))) {
                 const delta = Number(deltaRaw) / (10 ** token.decimals);
                 const direction = delta > 0 ? "INCOMING " : "OUTGOING ";
                 await sendTelegram(env, env.TELEGRAM_USER_ID,
