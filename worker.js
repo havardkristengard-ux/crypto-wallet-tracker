@@ -54,13 +54,43 @@ async function handleTelegramUpdate(update, env) {
   if (command === "/start" || command === "/help") {
     return sendTelegram(env, chatId,
       "Crypto Wallet Tracker\n\n" +
-      "/add <chain> <address> [label]\n" +
-      "Chains: eth, bsc, tron, btc, sol\n" +
-      "/list — show tracked wallets\n" +
-      "/watchusdt <wallet-id> — monitor Solana USDT\n" +
-      "/usdt — show tracked Solana USDT balances\n" +
-      "/remove <id> — stop tracking\n\n" +
-      "This version monitors native-coin balance changes only.");
+      "/addwallet <address> [chain] [name] — add wallet\n" +
+      "/wallets — show your wallets\n" +
+      "/balance — show balances\n" +
+      "/usdt — show Solana USDT balances\n" +
+      "/remove <wallet-id> — remove wallet\n\n" +
+      "Supported: SOL, BTC, TRON, ETH and BNB. USDT on Solana can be enabled with /watchusdt <wallet-id>.");
+  }
+
+  if (command === "/addwallet") {
+    if (!parts[1]) return sendTelegram(env, chatId, "Usage: /addwallet <address> [sol|btc|tron|eth|bsc] [name]");
+    const address = parts[1];
+    let chain = (parts[2] || "").toLowerCase();
+    let labelParts = parts.slice(3);
+    if (!chain || !CHAINS[chain]) {
+      if (validAddress("sol", address)) chain = "sol";
+      else if (validAddress("btc", address)) chain = "btc";
+      else if (validAddress("tron", address)) chain = "tron";
+      else if (validAddress("eth", address)) chain = "eth";
+      else return sendTelegram(env, chatId, "I could not identify that address. Add the network: /addwallet <address> sol|btc|tron|eth|bsc");
+    }
+    if (!validAddress(chain, address)) return sendTelegram(env, chatId, "That address does not look valid for " + CHAINS[chain].name + ".");
+    const id = crypto.randomUUID().slice(0, 8);
+    const label = labelParts.join(" ") || address.slice(0, 8) + "…";
+    const record = { id, chain, address, label, createdAt: new Date().toISOString() };
+    await env.CRYPTO_TRACKER_KV.put("wallet:" + id, JSON.stringify(record));
+    let reply = "Wallet added: " + label + " (" + CHAINS[chain].name + ")\\nID: " + id;
+    if (chain === "sol") {
+      try {
+        const usdt = await getSolUsdtBalance(address, env);
+        await env.CRYPTO_TRACKER_KV.put("usdt:" + id, usdt.raw);
+        reply += "\\nSolana USDT monitoring enabled. Current USDT: " + formatAmount(usdt.amount);
+      } catch (error) {
+        reply += "\\nUSDT setup pending; native SOL monitoring is active.";
+        console.error("Automatic USDT setup failed", error?.message || error);
+      }
+    }
+    return sendTelegram(env, chatId, reply);
   }
 
   if (command === "/add") {
@@ -137,7 +167,7 @@ async function handleTelegramUpdate(update, env) {
     return sendTelegram(env, chatId, tracked.length ? tracked.join("\n\n") : "No Solana USDT wallets tracked. Use /watchusdt <wallet-id>.");
   }
 
-  if (command === "/list") {
+  if (command === "/wallets" || command === "/list") {
     const wallets = await getWallets(env);
     if (!wallets.length) {
       return sendTelegram(env, chatId, "No wallets added yet. Use /add <chain> <address> [label].");
