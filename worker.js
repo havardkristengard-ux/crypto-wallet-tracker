@@ -49,7 +49,9 @@ export default {
           ]);
           data.push({
             id: wallet.id, label: wallet.label, address: wallet.address,
-            sol: native, usdt: tokens.USDT.amount, usdc: tokens.USDC.amount
+            sol: native, usdt: tokens.USDT.amount, usdc: tokens.USDC.amount,
+            category: wallet.category || "unknown", identification: wallet.identification || "unverified",
+            externalLabel: wallet.externalLabel || "", externalTags: wallet.externalTags || [], externalDomain: wallet.externalDomain || ""
           });
         }
         const market = await getMarketPrices(env);
@@ -81,9 +83,23 @@ export default {
           const id = crypto.randomUUID().slice(0, 8);
           const allowedCategories = ["unknown","exchange","casino","defi","payment","personal","other"];
           const selectedCategory = allowedCategories.includes(category) ? category : "unknown";
-          const record = { id, chain: "sol", address: address.trim(), label: (label || address.trim().slice(0, 8) + "…").trim().slice(0, 40), category: selectedCategory, identification: selectedCategory === "unknown" ? "unverified" : "manual", createdAt: new Date().toISOString() };
+          const record = { id, chain: "sol", address: address.trim(), label: (label || address.trim().slice(0, 8) + "…").trim().slice(0, 40), userLabel: (label || "").trim().slice(0, 40), category: selectedCategory, identification: selectedCategory === "unknown" ? "unverified" : "manual", createdAt: new Date().toISOString() };
+          if (env.SOLSCAN_API_KEY && selectedCategory === "unknown") {
+            try {
+              const metadata = await lookupSolscanWallet(record.address, env);
+              if (metadata?.account_label) {
+                record.externalLabel = metadata.account_label;
+                record.externalTags = Array.isArray(metadata.account_tags) ? metadata.account_tags : [];
+                record.externalDomain = metadata.account_domain || "";
+                record.identification = "solscan";
+                if (!record.userLabel) record.label = metadata.account_label.slice(0, 40);
+                record.category = inferWalletCategory(metadata);
+              }
+            } catch (error) { console.warn("Solscan wallet identification failed", error?.message || error); }
+          }
           await env.CRYPTO_TRACKER_KV.put("wallet:" + id, JSON.stringify(record));
           const warnings = [];
+          if (!env.SOLSCAN_API_KEY && selectedCategory === "unknown") warnings.push("Automatic identification requires SOLSCAN_API_KEY (Solscan Pro API). Wallet monitoring is active.");
           try {
             const balances = await getSolTokenBalances(record.address, env);
             await saveSolTokenBaselines(record, balances, env);
@@ -272,7 +288,7 @@ const fmt=n=>Number(n||0).toLocaleString("en-US",{maximumFractionDigits:8});
 function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 async function api(path,payload){const response=await fetch(path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(Object.assign({},payload||{},{initData:initData}))});let data;try{data=await response.json();}catch(_){throw new Error("Server returned an invalid response.");}if(!response.ok)throw new Error(data.error||("Request failed ("+response.status+")"));return data;}
 function walletMarkup(w,manage){return '<div class="wallet"><div class="walletrow"><button class="btn" data-wallet="'+esc(w.id)+'">'+esc(w.label)+' · Details</button>'+(manage?'<button class="btn danger" data-remove="'+esc(w.id)+'">Remove</button>':"")+'</div><div class="address">'+esc(w.address)+'</div><div class="walletbalances"><span>SOL<b>'+fmt(w.sol)+'</b></span><span>USDT<b>'+fmt(w.usdt)+'</b></span><span>USDC<b>'+fmt(w.usdc)+'</b></span></div></div>';}
-function managedWalletMarkup(w){const categoryLabels={unknown:"Unverified",exchange:"Exchange",casino:"Casino / Gambling",defi:"DeFi / Protocol",payment:"Payment Provider",personal:"Personal Wallet",other:"Other"};return '<div class="managed-wallet"><div class="managed-top"><div class="managed-title">'+esc(w.label)+'</div><div class="managed-actions"><button class="wallet-copy" data-copy="'+esc(w.address)+'">Copy address</button><button class="btn danger" data-remove="'+esc(w.id)+'">Remove</button></div></div><div class="managed-category">'+esc(categoryLabels[w.category||"unknown"]||"Unverified")+(w.identification==="manual"?' · Manual':' · Not verified')+'</div><div class="managed-address">'+esc(w.address)+'</div><div class="managed-balance-grid"><span>SOL<b>'+fmt(w.sol)+'</b></span><span>USDT<b>'+fmt(w.usdt)+'</b></span><span>USDC<b>'+fmt(w.usdc)+'</b></span></div><div style="margin-top:11px"><button class="btn" data-wallet="'+esc(w.id)+'">View wallet activity →</button></div></div>';}
+function managedWalletMarkup(w){const categoryLabels={unknown:"Unverified",exchange:"Exchange",casino:"Casino / Gambling",defi:"DeFi / Protocol",payment:"Payment Provider",personal:"Personal Wallet",other:"Other"};const source=w.identification==="solscan"?"Solscan label":w.identification==="manual"?"Manual":"Not identified";return '<div class="managed-wallet"><div class="managed-top"><div class="managed-title">'+esc(w.label)+'</div><div class="managed-actions"><button class="wallet-copy" data-copy="'+esc(w.address)+'">Copy address</button><button class="btn danger" data-remove="'+esc(w.id)+'">Remove</button></div></div><div class="managed-category">'+esc(categoryLabels[w.category||"unknown"]||"Unverified")+' · '+esc(source)+(w.externalTags&&w.externalTags.length?' · '+esc(w.externalTags.slice(0,3).join(", ")):'')+(w.externalDomain?' · '+esc(w.externalDomain):'')+'</div><div class="managed-address">'+esc(w.address)+'</div><div class="managed-balance-grid"><span>SOL<b>'+fmt(w.sol)+'</b></span><span>USDT<b>'+fmt(w.usdt)+'</b></span><span>USDC<b>'+fmt(w.usdc)+'</b></span></div><div style="margin-top:11px"><button class="btn" data-wallet="'+esc(w.id)+'">View wallet activity →</button></div></div>';}
 function renderManagedWallets(){const query=document.getElementById("walletSearch").value.trim().toLowerCase();const sort=document.getElementById("walletSort").value;let list=currentWallets.filter(w=>(w.label+" "+w.address).toLowerCase().includes(query));list.sort((a,b)=>sort==="name"?a.label.localeCompare(b.label):Number(b[sort]||0)-Number(a[sort]||0));document.getElementById("walletResults").textContent=list.length+" of "+currentWallets.length+" wallets";document.getElementById("managedWallets").innerHTML=list.map(managedWalletMarkup).join("")||'<div class="empty">No wallets match your search.</div>';}
 async function loadDashboard(){
  const dashboardEl=document.getElementById("dashboardWallets"),managedEl=document.getElementById("managedWallets");
@@ -771,6 +787,27 @@ async function getMarketPrices(env) {
     return { prices: cached.prices, source: cached.source + " (stale cache)", updatedAt: cached.updatedAt };
   }
   return { prices: null, source: "unavailable", updatedAt: null };
+}
+
+async function lookupSolscanWallet(address, env) {
+  if (!env.SOLSCAN_API_KEY) return null;
+  const response = await fetch("https://pro-api.solscan.io/v2.0/account/metadata?address=" + encodeURIComponent(address), {
+    headers: { accept: "application/json", token: env.SOLSCAN_API_KEY }
+  });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error("Solscan metadata HTTP " + response.status);
+  const result = await response.json();
+  return result?.success ? result.data : null;
+}
+
+function inferWalletCategory(metadata) {
+  const tags = (metadata?.account_tags || []).map(tag => String(tag).toLowerCase());
+  const text = tags.join(" ") + " " + String(metadata?.account_type || "").toLowerCase();
+  if (/exchange|cex|centralized|custod/.test(text)) return "exchange";
+  if (/gambling|casino|betting/.test(text)) return "casino";
+  if (/defi|dex|protocol|pool|lending|staking/.test(text)) return "defi";
+  if (/payment|processor/.test(text)) return "payment";
+  return "unknown";
 }
 
 async function getNativeBalance(wallet, env) {
