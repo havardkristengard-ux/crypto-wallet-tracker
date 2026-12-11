@@ -43,6 +43,22 @@ export default {
         const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
         const data = [];
         for (const wallet of wallets) {
+          if (env.SOLSCAN_API_KEY && !wallet.userLabel && (!wallet.identityCheckedAt || Date.now() - wallet.identityCheckedAt > 86400000)) {
+            try {
+              const metadata = await lookupSolscanWallet(wallet.address, env);
+              if (metadata) {
+                wallet.externalLabel = metadata.account_label || "";
+                wallet.externalTags = Array.isArray(metadata.account_tags) ? metadata.account_tags : [];
+                wallet.externalDomain = metadata.account_domain || "";
+                wallet.identification = metadata.account_label ? "solscan" : "unverified";
+                wallet.category = inferWalletCategory(metadata);
+              } else {
+                wallet.identification = "unverified";
+              }
+              wallet.identityCheckedAt = Date.now();
+              await env.CRYPTO_TRACKER_KV.put("wallet:" + wallet.id, JSON.stringify(wallet));
+            } catch (error) { console.warn("Existing wallet identity lookup failed", wallet.id, error?.message || error); }
+          }
           const [native, tokens] = await Promise.all([
             getNativeBalance(wallet, env),
             getSolTokenBalances(wallet.address, env)
