@@ -1,0 +1,10 @@
+name = "crypto-wallet-tracker"
+main = "worker.js"
+compatibility_date = "2026-12-11"
+
+[[kv_namespaces]]
+binding = "CRYPTO_TRACKER_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+[triggers]
+crons = ["*/1 * * * *"]
