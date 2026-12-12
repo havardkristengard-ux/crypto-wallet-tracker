@@ -449,6 +449,16 @@ async function handleTelegramUpdate(update, env) {
       "✅ Testvarsel fra Crypto Wallet Tracker\nTelegram-varsler fungerer som de skal.");
   }
 
+  if (command === "/simulatetx") {
+    const walletLabel = "DEMO WALLET (SIMULERT)";
+    await sendTelegram(env, chatId,
+      "🧪 SIMULERT TRANSAKSJON — INCOMING USDT\n\nWallet\n" + walletLabel +
+      "\n\nAmount\n+25.00 USDT\n\nNetwork\nSolana\n\nDette er kun en test. Ingen ekte transaksjon eller saldoendring.");
+    return sendTelegram(env, chatId,
+      "🧪 SIMULERT TRANSAKSJON — OUTGOING USDC\n\nWallet\n" + walletLabel +
+      "\n\nAmount\n-10.00 USDC\n\nNetwork\nSolana\n\nDette er kun en test. Ingen ekte transaksjon eller saldoendring.");
+  }
+
   if (command === "/addwallet") {
     if (!parts[1]) return sendTelegram(env, chatId, "Usage: /addwallet <address> [sol|btc|tron|eth|bsc] [name]");
     const address = parts[1];
