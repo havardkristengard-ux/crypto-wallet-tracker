@@ -459,6 +459,38 @@ async function handleTelegramUpdate(update, env) {
       "\n\nAmount\n-10.00 USDC\n\nNetwork\nSolana\n\nDette er kun en test. Ingen ekte transaksjon eller saldoendring.");
   }
 
+  if (command === "/testrpc") {
+    // Read-only live RPC check against the public USDC mint; no wallet is modified.
+    try {
+      const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+      const mint = SOL_TOKENS.USDC.mint;
+      const slot = await rpcCall(rpc, "getSlot", [{ commitment: "confirmed" }]);
+      const supply = await rpcCall(rpc, "getTokenSupply", [mint, { commitment: "confirmed" }]);
+      const signatures = await rpcCall(rpc, "getSignaturesForAddress", [mint, { limit: 1, commitment: "confirmed" }]);
+      let transactionStatus = "INGEN NYLIG SIGNATUR";
+      if (signatures.length) {
+        const tx = await rpcCall(rpc, "getTransaction", [signatures[0].signature, {
+          encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0
+        }]);
+        transactionStatus = tx && tx.meta ? "TRANSAKSJONSDATA MOTTATT" : "SIGNATUR FUNNET, MEN TRANSAKSJONSDATA MANGLER";
+      }
+
+      return sendTelegram(env, chatId,
+        "🔎 LIVE SOLANA RPC-TEST\n\n" +
+        "RPC-tilkobling: OK\n" +
+        "Siste bekreftede slot: " + slot + "\n" +
+        "USDC token supply: " + formatAmount(Number(supply.value.amount) / (10 ** supply.value.decimals)) + " USDC\n" +
+        "Signaturer funnet: " + signatures.length + "\n" +
+        "Transaksjonsoppslag: " + transactionStatus +
+        "\n\nKun lesetilgang mot offentlig USDC mint. Ingen lommebok eller saldo er endret.");
+    } catch (error) {
+      console.error("Live RPC test failed", error?.message || error);
+      return sendTelegram(env, chatId,
+        "❌ LIVE SOLANA RPC-TEST FEILET\n\n" + (error?.message || "Ukjent RPC-feil") +
+        "\n\nIngen lommebok eller saldo er endret.");
+    }
+  }
+
   if (command === "/testscan") {
     // Uses the same signature selection and token-delta analyzer as the live scanner.
     // All state is isolated under testscan: keys; mocked RPC data only.
