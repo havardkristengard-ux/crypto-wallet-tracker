@@ -637,7 +637,9 @@ async function checkAllWallets(env) {
 
       const key = "balance:" + wallet.id;
       const previous = await env.CRYPTO_TRACKER_KV.get(key);
-      await env.CRYPTO_TRACKER_KV.put(key, balance);
+      if (previous !== String(balance)) {
+        await env.CRYPTO_TRACKER_KV.put(key, balance);
+      }
 
       // First scan establishes a baseline; subsequent scans notify on change.
       const notificationsEnabled = (await env.CRYPTO_TRACKER_KV.get("notifications:" + env.TELEGRAM_USER_ID)) !== "off";
@@ -686,7 +688,11 @@ async function getSolSignatures(address, env, limit = 50) {
 
 async function saveSolTokenBaselines(wallet, balances, env) {
   for (const symbol of Object.keys(SOL_TOKENS)) {
-    await env.CRYPTO_TRACKER_KV.put("soltok:" + wallet.id + ":" + symbol, balances[symbol].raw);
+    const key = "soltok:" + wallet.id + ":" + symbol;
+    const current = await env.CRYPTO_TRACKER_KV.get(key);
+    if (current !== balances[symbol].raw) {
+      await env.CRYPTO_TRACKER_KV.put(key, balances[symbol].raw);
+    }
   }
 }
 
@@ -716,7 +722,7 @@ async function scanSolTokenTransactions(env) {
           // monitoring was enabled. If it now has signatures (for example, a
           // newly created associated token account), inspect them so the first
           // incoming transfer is not silently skipped.
-          if (cursor === null) {
+          if (cursor === null && signatures.length === 0) {
             await env.CRYPTO_TRACKER_KV.put(cursorKey, "NONE");
           }
           const unseen = [];
@@ -747,7 +753,9 @@ async function scanSolTokenTransactions(env) {
               }
             }
           }
-          if (signatures.length) await env.CRYPTO_TRACKER_KV.put(cursorKey, signatures[0].signature);
+          if (signatures.length && signatures[0].signature !== cursor) {
+            await env.CRYPTO_TRACKER_KV.put(cursorKey, signatures[0].signature);
+          }
         }
         const balances = await getSolTokenBalances(wallet.address, env);
         await saveSolTokenBaselines(wallet, balances, env);
