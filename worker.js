@@ -267,7 +267,24 @@ export default {
   },
 
   async scheduled(controller, env, ctx) {
-    ctx.waitUntil(Promise.all([checkAllWallets(env), scanSolTokenTransactions(env)]));
+    ctx.waitUntil((async () => {
+      const startedAt = Date.now();
+      const runId = new Date(startedAt).toISOString();
+      console.log("[CRON] Solana monitoring started", runId);
+      const results = await Promise.allSettled([
+        checkAllWallets(env),
+        scanSolTokenTransactions(env)
+      ]);
+      const names = ["native-balance-scan", "token-transaction-scan"];
+      results.forEach((result, index) => {
+        if (result.status === "fulfilled") {
+          console.log("[CRON] " + names[index] + " completed", runId);
+        } else {
+          console.error("[CRON] " + names[index] + " failed", runId, result.reason?.message || result.reason);
+        }
+      });
+      console.log("[CRON] Solana monitoring finished", runId, "durationMs", Date.now() - startedAt);
+    })());
   },
 };
 
