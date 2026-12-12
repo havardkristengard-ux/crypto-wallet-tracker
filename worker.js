@@ -1066,7 +1066,7 @@ function formatAmount(value) {
 }
 function walletMarkup(w,manage){
   const status=w.externalConfidence||"unknown";
-  const usd=w.solUsd!==null&&w.solUsd!==undefined ? " · $"+Number(w.solUsd).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2}) : "";
+  const usd=w.solUsd!==null&&w.solUsd!==undefined ? " · $"+Number(w.solUsd).toFixed(2) : "";
   return '<div class="wallet"><div class="walletrow"><button class="btn" data-wallet="'+esc(w.id)+'">'+esc(w.label)+' · Details</button>'+(manage?'<button class="btn danger" data-remove="'+esc(w.id)+'">Remove</button>':"")+'</div><div class="address">'+esc(w.address)+'</div><div class="muted">Identity: <b>'+status.toUpperCase()+'</b>'+(w.externalLabel?' · '+esc(w.externalLabel):"")+(w.externalSource?' · '+esc(w.externalSource):"")+'</div><div class="walletbalances"><span>SOL<b>'+fmt(w.sol)+usd+'</b></span><span>USDT<b>'+fmt(w.usdt)+'</b></span><span>USDC<b>'+fmt(w.usdc)+'</b></span></div></div>';
 }
 function managedWalletMarkup(w){
