@@ -142,7 +142,7 @@ export default {
 
     if (url.pathname === "/api/manage" && request.method === "POST") {
       try {
-        const { initData, action, address, label, category, walletId, enabled } = await request.json();
+        const { initData, action, address, label, category, walletId, enabled, rule } = await request.json();
         const user = await validateTelegramInitData(initData, env);
         if (!user) return Response.json({ error: "Unauthorized" }, { status: 401 });
         if (action === "add") {
@@ -221,6 +221,25 @@ export default {
           await env.CRYPTO_TRACKER_KV.put("notifications:" + user.id, enabled ? "on" : "off");
           return Response.json({ ok: true, enabled: !!enabled });
         }
+        if (action === "get-smart-alert") {
+          const raw = await env.CRYPTO_TRACKER_KV.get("smart-alert-rule:" + user.id);
+          let saved = null; try { saved = raw ? JSON.parse(raw) : null; } catch {}
+          return Response.json({ ok: true, rule: saved || { enabled: false, asset: "all", direction: "all", walletId: "all", minUsd: 0 } });
+        }
+        if (action === "save-smart-alert") {
+          const input = rule || {};
+          const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+          const clean = {
+            enabled: input.enabled === true,
+            asset: ["all","SOL","USDT","USDC"].includes(input.asset) ? input.asset : "all",
+            direction: ["all","incoming","outgoing"].includes(input.direction) ? input.direction : "all",
+            walletId: input.walletId === "all" || wallets.some(w => w.id === input.walletId) ? input.walletId : "all",
+            minUsd: Math.max(0, Math.min(100000000, Number(input.minUsd) || 0))
+          };
+          await env.CRYPTO_TRACKER_KV.put("smart-alert-rule:" + user.id, JSON.stringify(clean));
+          return Response.json({ ok: true, rule: clean });
+        }
+
         return Response.json({ error: "Unknown action." }, { status: 400 });
       } catch (error) {
         console.error("Mini App manage error", error?.message || error);
@@ -471,7 +490,15 @@ h1{font-size:12px;color:var(--muted);letter-spacing:1.4px;font-weight:700;margin
 <div id="counterpartyList" class="loading">Analyzing counterparties…</div>
 <div id="counterpartyProfile" class="card" style="display:none;margin:14px 0"></div>
 <div id="activityList" class="loading">Loading transactions…</div></section>
-<section id="alerts" class="page"><h1>ALERT PREFERENCES</h1><div class="card"><div class="settingrow"><div><div class="walletname">Transaction notifications</div><div class="muted">Receive incoming and outgoing transfer alerts in Telegram.</div></div><input id="notifyToggle" class="toggle" type="checkbox" checked></div><div class="muted" id="notifyStatus">Notifications are enabled.</div></div></section>
+<section id="alerts" class="page"><h1>ALERT PREFERENCES</h1><div class="card"><div class="settingrow"><div><div class="walletname">Transaction notifications</div><div class="muted">Receive incoming and outgoing transfer alerts in Telegram.</div></div><input id="notifyToggle" class="toggle" type="checkbox" checked></div><div class="muted" id="notifyStatus">Notifications are enabled.</div></div>
+<div class="sectionhead"><h2>SMART ALERT FILTER</h2></div><div class="card">
+<div class="settingrow"><div><div class="walletname">Enable smart filter</div><div class="muted">Only matching transfers send Telegram alerts.</div></div><input id="smartAlertEnabled" class="toggle" type="checkbox"></div>
+<label>ASSET</label><select id="smartAlertAsset" class="field"><option value="all">All assets</option><option value="SOL">SOL</option><option value="USDT">USDT</option><option value="USDC">USDC</option></select>
+<label>DIRECTION</label><select id="smartAlertDirection" class="field"><option value="all">Incoming + outgoing</option><option value="incoming">Incoming only</option><option value="outgoing">Outgoing only</option></select>
+<label>WALLET</label><select id="smartAlertWallet" class="field"><option value="all">All wallets</option></select>
+<label>MINIMUM VALUE (USD)</label><input id="smartAlertMinimum" class="field" type="number" min="0" step="0.01" value="0">
+<button id="saveSmartAlert" class="btn primary full">Save smart alert rules</button><div id="smartAlertStatus" class="muted" style="margin-top:10px">Smart filter is off.</div>
+</div></section>
 <section id="settings" class="page"><h1>SETTINGS</h1><div class="card"><div class="settingrow"><div><div class="walletname">Network</div><div class="muted">Solana Mainnet</div></div><span class="hint">ACTIVE</span></div><div class="settingrow"><div><div class="walletname">Monitored assets</div><div class="muted">SOL · USDT · USDC</div></div></div><div class="settingrow"><div><div class="walletname">Refresh interval</div><div class="muted">60 seconds</div></div></div><div class="settingrow"><div><div class="walletname">Security</div><div class="muted">Telegram account verification</div></div><span class="hint">ON</span></div></div></section>
 <nav><button class="active" data-page="dashboard"><i>▦</i>Home</button><button data-page="wallets"><i>◉</i>Wallets</button><button data-page="activity"><i>⇄</i>Activity</button><button data-page="alerts"><i>♧</i>Alerts</button><button data-page="settings"><i>⚙</i>Settings</button></nav>
 <script>
@@ -491,7 +518,7 @@ async function loadDashboard(){
  dashboardEl.textContent="Loading wallets…";managedEl.textContent="Loading wallets…";
  try{
   if(!initData)throw new Error("Telegram did not provide login data. Close this window and open the app using the bot menu button.");
-  const data=await api("/api/dashboard");currentWallets=data.wallets||[];
+  const data=await api("/api/dashboard");currentWallets=data.wallets||[];const smartWallet=document.getElementById("smartAlertWallet");if(smartWallet){const selected=smartWallet.value;smartWallet.innerHTML='<option value="all">All wallets</option>'+currentWallets.map(w=>'<option value="'+esc(w.id)+'">'+esc(w.label)+'</option>').join("");if([...smartWallet.options].some(o=>o.value===selected))smartWallet.value=selected;}
   try {
    const monitoring=await api("/api/monitoring");
    document.getElementById("monitoringState").textContent=monitoring.lastRun?"● SCHEDULED":"● WAITING";
@@ -617,8 +644,29 @@ document.getElementById("walletSort").addEventListener("change",renderManagedWal
 document.getElementById("toggleAddWallet").addEventListener("click",()=>{const body=document.getElementById("walletAddForm"),collapsed=body.classList.toggle("collapsed");document.getElementById("toggleAddWallet").setAttribute("aria-expanded",String(!collapsed));document.getElementById("addChevron").textContent=collapsed?"+":"−";});
 document.getElementById("addWalletButton").addEventListener("click",addWallet);
 document.getElementById("notifyToggle").addEventListener("change",saveNotifications);
+async function loadSmartAlertRule(){
+ try {
+  const data=await api("/api/manage",{action:"get-smart-alert"}),r=data.rule||{};
+  document.getElementById("smartAlertEnabled").checked=!!r.enabled;
+  document.getElementById("smartAlertAsset").value=r.asset||"all";
+  document.getElementById("smartAlertDirection").value=r.direction||"all";
+  document.getElementById("smartAlertWallet").value=r.walletId||"all";
+  document.getElementById("smartAlertMinimum").value=Number(r.minUsd||0);
+  document.getElementById("smartAlertStatus").textContent=r.enabled?"Smart filter is active.":"Smart filter is off.";
+ } catch(e) { document.getElementById("smartAlertStatus").textContent=e.message; }
+}
+async function saveSmartAlertRule(){
+ const button=document.getElementById("saveSmartAlert"),status=document.getElementById("smartAlertStatus");
+ button.disabled=true;status.textContent="Saving…";
+ const rule={enabled:document.getElementById("smartAlertEnabled").checked,asset:document.getElementById("smartAlertAsset").value,direction:document.getElementById("smartAlertDirection").value,walletId:document.getElementById("smartAlertWallet").value,minUsd:document.getElementById("smartAlertMinimum").value};
+ try { const result=await api("/api/manage",{action:"save-smart-alert",rule});status.textContent=result.rule.enabled?"Smart alert rules saved and active.":"Rules saved. Smart filter is off."; }
+ catch(e) { status.textContent="Could not save: "+e.message; }
+ finally { button.disabled=false; }
+}
+document.getElementById("saveSmartAlert").addEventListener("click",saveSmartAlertRule);
+
 window.addEventListener("error",event=>{const el=document.getElementById("dashboardWallets");if(el)el.innerHTML='<div class="error">App error: '+esc(event.message)+'</div>';});
-loadDashboard();loadNotificationSetting();setInterval(loadDashboard,60000);
+loadDashboard();loadNotificationSetting();loadSmartAlertRule();setInterval(loadDashboard,60000);
 </script></body></html>`; 
 
 async function handleTelegramUpdate(update, env) {
@@ -1048,7 +1096,8 @@ async function checkAllWallets(env) {
       const notificationsEnabled = (await env.CRYPTO_TRACKER_KV.get("notifications:" + env.TELEGRAM_USER_ID)) !== "off";
       if (notificationsEnabled && previous !== null && previous !== balance) {
         const delta = Number(balance) - Number(previous);
-        const direction = delta > 0 ? "INCREASE" : "DECREASE";
+        const direction = delta > 0 ? "incoming" : "outgoing";
+        if (await smartAlertAllows(env, env.TELEGRAM_USER_ID, wallet, "SOL", direction, Math.abs(delta))) {
         await sendTelegram(env, env.TELEGRAM_USER_ID,
           `${delta > 0 ? "↗  INCOMING" : "↘  OUTGOING"} SOL\n\nWallet\n${wallet.label}\n\nAmount\n${delta > 0 ? "+" : ""}${formatAmount(delta)} SOL\n\nNew balance\n${formatAmount(Number(balance))} SOL\n\nNetwork\nSolana`);
         const alertId = crypto.randomUUID();
@@ -1058,6 +1107,7 @@ async function checkAllWallets(env) {
           symbol: "SOL", direction: delta > 0 ? "incoming" : "outgoing",
           url: "https://solscan.io/account/" + wallet.address, source: "balance-change"
         }));
+        }
       }
     } catch (error) {
       console.error("Scan failed for", wallet.id, error?.message || error);
@@ -1175,6 +1225,11 @@ async function scanSolTokenTransactions(env) {
           });
           for (const alert of analysis.alerts) {
             const delta = Number(alert.deltaRaw) / (10 ** token.decimals);
+            const alertDirection = delta > 0 ? "incoming" : "outgoing";
+            if (!(await smartAlertAllows(env, env.TELEGRAM_USER_ID, wallet, symbol, alertDirection, Math.abs(delta)))) {
+              await env.CRYPTO_TRACKER_KV.put("soltok-tx:" + wallet.id + ":" + alert.signature, "1");
+              continue;
+            }
             await sendTelegram(env, env.TELEGRAM_USER_ID,
               (delta > 0 ? "↗  INCOMING " : "↘  OUTGOING ") + symbol +
               "\n\nWallet\n" + wallet.label +
@@ -1487,6 +1542,21 @@ async function editTelegramMessage(env, chatId, messageId, text, replyMarkup) {
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ chat_id: chatId, message_id: messageId, text, reply_markup: replyMarkup })
   });
+}
+
+async function smartAlertAllows(env, userId, wallet, symbol, direction, amount) {
+  const raw = await env.CRYPTO_TRACKER_KV.get("smart-alert-rule:" + userId);
+  if (!raw) return true;
+  let rule; try { rule = JSON.parse(raw); } catch { return true; }
+  if (!rule.enabled) return true;
+  if (rule.asset !== "all" && rule.asset !== symbol) return false;
+  if (rule.direction !== "all" && rule.direction !== direction) return false;
+  if (rule.walletId !== "all" && rule.walletId !== wallet.id) return false;
+  const minimum = Number(rule.minUsd || 0);
+  if (minimum <= 0) return true;
+  if (symbol === "USDT" || symbol === "USDC") return Number(amount) >= minimum;
+  const market = await getMarketPrices(env);
+  return Number(amount) * Number(market.prices?.sol || 0) >= minimum;
 }
 
 async function sendTelegram(env, chatId, text, replyMarkup) {
