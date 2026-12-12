@@ -460,7 +460,8 @@ async function recordPortfolioSnapshot(env) {
   if (!wallets.length) return;
   const day = new Date().toISOString().slice(0, 10);
   const key = "portfolio-snapshot:" + day;
-  if (await env.CRYPTO_TRACKER_KV.get(key)) return;
+  const existingSnapshot = await env.CRYPTO_TRACKER_KV.get(key);
+  if (existingSnapshot) { try { if (Array.isArray(JSON.parse(existingSnapshot).wallets)) return; } catch {} }
   const market = await getMarketPrices(env);
   if (!market.prices) return;
   let sol = 0, usdt = 0, usdc = 0;
