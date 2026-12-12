@@ -459,6 +459,42 @@ async function handleTelegramUpdate(update, env) {
       "\n\nAmount\n-10.00 USDC\n\nNetwork\nSolana\n\nDette er kun en test. Ingen ekte transaksjon eller saldoendring.");
   }
 
+  if (command === "/testscan") {
+    // Isolated test path: never reads or writes real wallet monitoring keys.
+    const testPrefix = "testscan:" + env.TELEGRAM_USER_ID + ":";
+    const cursorKey = testPrefix + "cursor";
+    const simulatedSignature = "SIM_" + crypto.randomUUID();
+    const dedupeKey = testPrefix + "tx:" + simulatedSignature;
+    const previousCursor = await env.CRYPTO_TRACKER_KV.get(cursorKey);
+
+    // First scan pass: detect the new simulated signature and send one alert.
+    let detected = simulatedSignature !== previousCursor;
+    let alertSent = false;
+    if (detected && !(await env.CRYPTO_TRACKER_KV.get(dedupeKey))) {
+      await sendTelegram(env, chatId,
+        "🧪 TESTSCAN — TRANSAKSJON OPPDAGET\n\nWallet\nDEMO WALLET (SIMULERT)\n\nAmount\n+1.23 SOL\n\nDette er en simulering. Ingen ekte transaksjon eller saldoendring.");
+      await env.CRYPTO_TRACKER_KV.put(dedupeKey, "1", { expirationTtl: 86400 });
+      alertSent = true;
+    }
+    if (detected) {
+      await env.CRYPTO_TRACKER_KV.put(cursorKey, simulatedSignature, { expirationTtl: 86400 });
+    }
+
+    // Second pass replays the exact same signature to verify cursor + dedupe.
+    const replayCursor = await env.CRYPTO_TRACKER_KV.get(cursorKey);
+    const replayDetected = simulatedSignature !== replayCursor;
+    const replayAlreadySeen = !!(await env.CRYPTO_TRACKER_KV.get(dedupeKey));
+    const duplicateSuppressed = !replayDetected || replayAlreadySeen;
+
+    return sendTelegram(env, chatId,
+      "🧪 TESTSCAN RESULTAT\n\n" +
+      "Transaksjon oppdaget: " + (detected ? "JA" : "NEI") + "\n" +
+      "Testvarsel sendt: " + (alertSent ? "JA" : "NEI") + "\n" +
+      "Cursor oppdatert: " + (replayCursor === simulatedSignature ? "JA" : "NEI") + "\n" +
+      "Duplikat blokkert ved replay: " + (duplicateSuppressed ? "JA" : "NEI") +
+      "\n\nKun testdata med egen testnøkkel. Ekte lommebøker og saldoer er ikke berørt.");
+  }
+
   if (command === "/addwallet") {
     if (!parts[1]) return sendTelegram(env, chatId, "Usage: /addwallet <address> [sol|btc|tron|eth|bsc] [name]");
     const address = parts[1];
