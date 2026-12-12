@@ -1111,7 +1111,8 @@ async function checkAllWallets(env) {
       const notificationsEnabled = (await env.CRYPTO_TRACKER_KV.get("notifications:" + env.TELEGRAM_USER_ID)) !== "off";
       if (notificationsEnabled && previous !== null && previous !== balance) {
         const delta = Number(balance) - Number(previous);
-        const direction = delta > 0 ? "INCREASE" : "DECREASE";
+        const direction = delta > 0 ? "incoming" : "outgoing";
+        if (await smartAlertAllows(env, wallet, "SOL", direction, Math.abs(delta))) {
         await sendTelegram(env, env.TELEGRAM_USER_ID,
           `${delta > 0 ? "↗  INCOMING" : "↘  OUTGOING"} SOL\n\nWallet\n${wallet.label}\n\nAmount\n${delta > 0 ? "+" : ""}${formatAmount(delta)} SOL\n\nNew balance\n${formatAmount(Number(balance))} SOL\n\nNetwork\nSolana`);
         const alertId = crypto.randomUUID();
@@ -1121,6 +1122,7 @@ async function checkAllWallets(env) {
           symbol: "SOL", direction: delta > 0 ? "incoming" : "outgoing",
           url: "https://solscan.io/account/" + wallet.address, source: "balance-change"
         }));
+        }
       }
     } catch (error) {
       console.error("Scan failed for", wallet.id, error?.message || error);
@@ -1238,6 +1240,8 @@ async function scanSolTokenTransactions(env) {
           });
           for (const alert of analysis.alerts) {
             const delta = Number(alert.deltaRaw) / (10 ** token.decimals);
+            const alertDirection = delta > 0 ? "incoming" : "outgoing";
+            if (!(await smartAlertAllows(env, wallet, symbol, alertDirection, Math.abs(delta)))) { await env.CRYPTO_TRACKER_KV.put("soltok-tx:" + wallet.id + ":" + alert.signature, "1"); continue; }
             await sendTelegram(env, env.TELEGRAM_USER_ID,
               (delta > 0 ? "↗  INCOMING " : "↘  OUTGOING ") + symbol +
               "\n\nWallet\n" + wallet.label +
@@ -1552,6 +1556,7 @@ async function editTelegramMessage(env, chatId, messageId, text, replyMarkup) {
   });
 }
 
+async function smartAlertAllows(env, wallet, symbol, direction, amount) { const raw=await env.CRYPTO_TRACKER_KV.get('smart-alert-rule:'+env.TELEGRAM_USER_ID); if(!raw)return true; let r; try{r=JSON.parse(raw)}catch(e){return true} if(!r.enabled)return true; if(r.asset!=='all'&&r.asset!==symbol)return false; if(r.walletId!=='all'&&r.walletId!==wallet.id)return false; if(r.direction!=='all'&&r.direction!==direction)return false; if(Number(r.minUsd||0)<=0)return true; const p=await getMarketPrices(env); const price=symbol==='SOL'?Number(p.prices?.sol||0):Number(p.prices?.[symbol.toLowerCase()]||1); return Number(amount)*price>=Number(r.minUsd); }
 async function sendTelegram(env, chatId, text, replyMarkup) {
   if (!env.TELEGRAM_BOT_TOKEN) throw new Error("Missing TELEGRAM_BOT_TOKEN secret");
   const payload = { chat_id: chatId, text };
