@@ -543,7 +543,7 @@ function openCounterpartyProfile(address){
  const rows=allActivity.filter(t=>t.counterparty===address).sort((a,b)=>(b.timestamp||0)-(a.timestamp||0));
  const incoming=rows.filter(t=>t.direction==="incoming"),outgoing=rows.filter(t=>t.direction==="outgoing");
  const totals={SOL:{in:0,out:0},USDT:{in:0,out:0},USDC:{in:0,out:0}};
- rows.forEach(t=>{if(totals[t.symbol])totals[t.symbol][t.direction]+=Number(t.amount||0);});
+ rows.forEach(t=>{if(totals[t.symbol])totals[t.symbol][t.direction==="incoming"?"in":"out"]+=Number(t.amount||0);});
  const prices=window.activityMarketPrices||{};
  const usd=(symbol,v)=>v*(Number(prices[symbol.toLowerCase()]||0));
  const usdIn=Object.entries(totals).reduce((n,[k,v])=>n+usd(k,v.in),0);
