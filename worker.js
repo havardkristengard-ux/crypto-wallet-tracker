@@ -731,6 +731,51 @@ async function handleTelegramUpdate(update, env) {
       "\n\nAmount\n-10.00 USDC\n\nNetwork\nSolana\n\nDette er kun en test. Ingen ekte transaksjon eller saldoendring.");
   }
 
+  if (command === "/testsmartalert") {
+    try {
+      const rawRule = await env.CRYPTO_TRACKER_KV.get("smart-alert-rule:" + env.TELEGRAM_USER_ID);
+      let rule = null;
+      try { rule = rawRule ? JSON.parse(rawRule) : null; } catch {}
+      if (!rule) {
+        return sendTelegram(env, chatId,
+          "⚠️ SMART ALERT-TEST\n\nIngen lagrede Smart Alert-regler funnet. Åpne Mini App → Alerts, lagre reglene og prøv igjen.");
+      }
+      const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+      const selectedWallet = rule.walletId && rule.walletId !== "all"
+        ? wallets.find(w => w.id === rule.walletId)
+        : (wallets[0] || { id: "DEMO", label: "DEMO WALLET (SIMULERT)" });
+      if (!selectedWallet) {
+        return sendTelegram(env, chatId,
+          "⚠️ SMART ALERT-TEST\n\nDen valgte lommeboken finnes ikke lenger. Velg en gyldig lommebok i Alerts og lagre på nytt.");
+      }
+      const otherWallet = { id: "__smart_test_other__", label: "OTHER TEST WALLET" };
+      const cases = [
+        { name: "USDT incoming 25 USD", wallet: selectedWallet, symbol: "USDT", direction: "incoming", amount: 25 },
+        { name: "USDT outgoing 25 USD", wallet: selectedWallet, symbol: "USDT", direction: "outgoing", amount: 25 },
+        { name: "USDC incoming 25 USD", wallet: selectedWallet, symbol: "USDC", direction: "incoming", amount: 25 },
+        { name: "USDT incoming 5 USD", wallet: selectedWallet, symbol: "USDT", direction: "incoming", amount: 5 },
+        { name: "USDT incoming 25 USD (other wallet)", wallet: otherWallet, symbol: "USDT", direction: "incoming", amount: 25 }
+      ];
+      const results = [];
+      for (const test of cases) {
+        const allowed = await smartAlertAllows(env, env.TELEGRAM_USER_ID, test.wallet, test.symbol, test.direction, test.amount);
+        results.push((allowed ? "✅ ALLOWED  " : "⛔ BLOCKED  ") + test.name);
+      }
+      return sendTelegram(env, chatId,
+        "🧪 SMART ALERT FILTER TEST\n\nSaved rule\n" +
+        (rule.enabled ? "ON" : "OFF") + " · " + (rule.asset || "all") + " · " +
+        (rule.direction || "all") + " · min $" + Number(rule.minUsd || 0).toFixed(2) +
+        "\nWallet: " + (rule.walletId === "all" ? "All wallets" : selectedWallet.label) +
+        "\n\nSIMULATED CASES\n" + results.join("\n") +
+        "\n\nRead-only test: no real transactions, Telegram alerts to other users, wallet changes or balance changes.");
+    } catch (error) {
+      console.error("Smart alert test failed", error?.message || error);
+      return sendTelegram(env, chatId,
+        "❌ SMART ALERT-TEST FEILET\n\n" + (error?.message || "Ukjent feil") +
+        "\n\nIngen lommebok eller saldo er endret.");
+    }
+  }
+
   if (command === "/testpublic") {
     // Read-only test of the live token scanner against the first registered Solana watchlist wallet.
     // Uses real RPC signatures/transactions and the exact analyzer used by cron; no KV writes.
