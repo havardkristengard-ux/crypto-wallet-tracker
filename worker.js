@@ -387,7 +387,14 @@ h1{font-size:12px;color:var(--muted);letter-spacing:1.4px;font-weight:700;margin
 <select id="activityWallet" class="field"><option value="all">All wallets</option></select>
 <select id="activityDirection" class="field"><option value="all">All activity</option><option value="incoming">Deposits</option><option value="outgoing">Withdrawals</option></select>
 <select id="activityAsset" class="field"><option value="all">All assets</option><option value="SOL">SOL</option><option value="USDT">USDT</option><option value="USDC">USDC</option></select>
+<select id="activityPeriod" class="field"><option value="all">Last 20 days</option><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="30">Last 30 days</option></select>
 </div></div>
+<div class="wallet-summary" id="activityStats">
+<div><span>TRANSACTIONS</span><b id="activityTotal">—</b></div>
+<div><span>INCOMING</span><b id="activityIncoming">—</b></div>
+<div><span>OUTGOING</span><b id="activityOutgoing">—</b></div>
+</div>
+<div id="activityNet" class="muted" style="margin:0 2px 12px">Net flow by asset</div>
 <div id="activityList" class="loading">Loading transactions…</div></section>
 <section id="alerts" class="page"><h1>ALERT PREFERENCES</h1><div class="card"><div class="settingrow"><div><div class="walletname">Transaction notifications</div><div class="muted">Receive incoming and outgoing transfer alerts in Telegram.</div></div><input id="notifyToggle" class="toggle" type="checkbox" checked></div><div class="muted" id="notifyStatus">Notifications are enabled.</div></div></section>
 <section id="settings" class="page"><h1>SETTINGS</h1><div class="card"><div class="settingrow"><div><div class="walletname">Network</div><div class="muted">Solana Mainnet</div></div><span class="hint">ACTIVE</span></div><div class="settingrow"><div><div class="walletname">Monitored assets</div><div class="muted">SOL · USDT · USDC</div></div></div><div class="settingrow"><div><div class="walletname">Refresh interval</div><div class="muted">60 seconds</div></div></div><div class="settingrow"><div><div class="walletname">Security</div><div class="muted">Telegram account verification</div></div><span class="hint">ON</span></div></div></section>
@@ -460,15 +467,27 @@ function renderActivity(){
  const walletId=document.getElementById("activityWallet").value;
  const direction=document.getElementById("activityDirection").value;
  const asset=document.getElementById("activityAsset").value;
+ const period=document.getElementById("activityPeriod").value;
+ const cutoff=period==="all"?0:Math.floor(Date.now()/1000)-Number(period)*86400;
  const filtered=allActivity.filter(t=>{
   const wallet=currentWallets.find(w=>w.id===t.walletId);
-  const searchable=(t.wallet+" "+(wallet?wallet.address:"")).toLowerCase();
-  return (!query||searchable.includes(query))&&(walletId==="all"||t.walletId===walletId)&&(direction==="all"||t.direction===direction)&&(asset==="all"||t.symbol===asset);
+  const searchable=(t.wallet+" "+(wallet?wallet.address:"")+" "+(t.signature||"")+" "+String(t.amount||"")).toLowerCase();
+  return (!query||searchable.includes(query))&&(walletId==="all"||t.walletId===walletId)&&(direction==="all"||t.direction===direction)&&(asset==="all"||t.symbol===asset)&&(!cutoff||(t.timestamp||0)>=cutoff);
  });
+ const incoming=filtered.filter(t=>t.direction==="incoming"),outgoing=filtered.filter(t=>t.direction==="outgoing");
  document.getElementById("activityCount").textContent=filtered.length+" transactions · "+(walletId==="all"?"All wallets":(currentWallets.find(w=>w.id===walletId)?.label||"Selected wallet"));
+ document.getElementById("activityTotal").textContent=String(filtered.length);
+ document.getElementById("activityIncoming").textContent=String(incoming.length);
+ document.getElementById("activityOutgoing").textContent=String(outgoing.length);
+ const symbols=["SOL","USDT","USDC"];
+ document.getElementById("activityNet").textContent="Net flow · "+symbols.map(symbol=>{
+  const inTotal=incoming.filter(t=>t.symbol===symbol).reduce((sum,t)=>sum+Number(t.amount||0),0);
+  const outTotal=outgoing.filter(t=>t.symbol===symbol).reduce((sum,t)=>sum+Number(t.amount||0),0);
+  return symbol+" "+(inTotal-outTotal>=0?"+":"")+fmt(inTotal-outTotal);
+ }).join(" · ");
  const groups={};
  filtered.forEach(t=>{const date=t.timestamp?new Date(t.timestamp*1000).toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"}):"Unknown date";(groups[date]||(groups[date]=[])).push(t);});
- const html=Object.entries(groups).map(([date,items])=>'<div class="activity-group"><div class="activity-date">'+esc(date)+'</div><div class="activity-list">'+items.map(t=>'<a class="activity-row" href="'+esc(t.url)+'" target="_blank" rel="noopener"><div class="activity-icon '+(t.direction==="outgoing"?"out":"in")+'">'+(t.direction==="outgoing"?"↗":"↙")+'</div><div class="activity-main"><div class="activity-wallet">'+esc(t.wallet)+' · '+esc(t.symbol)+'</div><div class="activity-meta">'+(t.timestamp?new Date(t.timestamp*1000).toLocaleTimeString("en-US",{hour:"2-digit",minute:"2-digit"}):"Time unavailable")+' · '+(t.direction==="incoming"?"Deposit":"Withdrawal")+' · Solscan ↗</div></div><div class="activity-value '+(t.direction==="outgoing"?"out":"in")+'">'+(t.direction==="incoming"?"+":"−")+fmt(t.amount)+' '+esc(t.symbol)+'</div></a>').join("")+'</div></div>').join("");
+ const html=Object.entries(groups).map(([date,items])=>'<div class="activity-group"><div class="activity-date">'+esc(date)+'</div><div class="activity-list">'+items.map(t=>'<a class="activity-row" href="'+esc(t.url||"#")+'" target="_blank" rel="noopener"><div class="activity-icon '+(t.direction==="outgoing"?"out":"in")+'">'+(t.direction==="outgoing"?"↗":"↙")+'</div><div class="activity-main"><div class="activity-wallet">'+esc(t.wallet)+' · '+esc(t.symbol)+'</div><div class="activity-meta">'+(t.timestamp?new Date(t.timestamp*1000).toLocaleTimeString("en-US",{hour:"2-digit",minute:"2-digit"}):"Time unavailable")+' · '+(t.direction==="incoming"?"Deposit":"Withdrawal")+' · '+esc((t.signature||"").slice(0,10))+'… · Solscan ↗</div></div><div class="activity-value '+(t.direction==="outgoing"?"out":"in")+'">'+(t.direction==="incoming"?"+":"−")+fmt(t.amount)+' '+esc(t.symbol)+'</div></a>').join("")+'</div></div>').join("");
  document.getElementById("activityList").innerHTML=html||'<div class="empty">No transactions match these filters.</div>';
 }
 async function loadActivity(){
@@ -486,7 +505,7 @@ async function openWalletDetails(id){const w=currentWallets.find(x=>x.id===id);i
 
 async function saveNotifications(){const toggle=document.getElementById("notifyToggle"),enabled=toggle.checked;try{await api("/api/manage",{action:"notifications",enabled:enabled});document.getElementById("notifyStatus").textContent=enabled?"Notifications are enabled.":"Notifications are paused.";}catch(e){document.getElementById("notifyStatus").textContent=e.message;toggle.checked=!enabled;}}
 async function loadNotificationSetting(){try{const d=await api("/api/dashboard"),enabled=d.notificationsEnabled!==false;document.getElementById("notifyToggle").checked=enabled;document.getElementById("notifyStatus").textContent=enabled?"Notifications are enabled.":"Notifications are paused.";}catch(_){}}
-["activitySearch","activityWallet","activityDirection","activityAsset"].forEach(id=>{const el=document.getElementById(id);el.addEventListener(id==="activitySearch"?"input":"change",renderActivity);});
+["activitySearch","activityWallet","activityDirection","activityAsset","activityPeriod"].forEach(id=>{const el=document.getElementById(id);el.addEventListener(id==="activitySearch"?"input":"change",renderActivity);});
 document.querySelectorAll("nav button").forEach(button=>button.addEventListener("click",()=>{document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===button));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===button.dataset.page));if(button.dataset.page==="activity")loadActivity();if(button.dataset.page==="wallets")loadDashboard();}));
 document.addEventListener("click",event=>{const copy=event.target.closest("[data-copy]");if(copy){const address=copy.dataset.copy;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(address).then(()=>{copy.textContent="Copied";setTimeout(()=>copy.textContent="Copy address",1400);}).catch(()=>window.prompt("Copy wallet address",address));}else{window.prompt("Copy wallet address",address);}return;}const remove=event.target.closest("[data-remove]");if(remove){removeWallet(remove.dataset.remove);return;}const wallet=event.target.closest("[data-wallet]");if(wallet){openWalletDetails(wallet.dataset.wallet);return;}const refresh=event.target.closest("[data-refresh]");if(refresh){if(refresh.dataset.refresh==="activity")loadActivity();else if(refresh.dataset.refresh==="recent")loadRecentAlerts(true);else loadDashboard();}});
 document.getElementById("backToWallets").addEventListener("click",()=>{document.querySelectorAll(".page").forEach(p=>p.classList.toggle("active",p.id==="wallets"));document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("active",b.dataset.page==="wallets"));});
