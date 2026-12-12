@@ -35,6 +35,27 @@ export default {
       return new Response(MINI_APP_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
     }
 
+    if (url.pathname === "/api/analytics" && request.method === "POST") {
+      try {
+        const { initData } = await request.json();
+        const user = await validateTelegramInitData(initData, env);
+        if (!user) return Response.json({ error: "Unauthorized" }, { status: 401 });
+        const listing = await env.CRYPTO_TRACKER_KV.list({ prefix: "portfolio-snapshot:", limit: 100 });
+        const history = [];
+        for (const key of listing.keys) {
+          const raw = await env.CRYPTO_TRACKER_KV.get(key.name);
+          if (raw) { try { history.push(JSON.parse(raw)); } catch {} }
+        }
+        history.sort((a, b) => a.timestamp - b.timestamp);
+        const first = history.length ? Number(history[0].totalUsd) : null;
+        const latest = history.length ? Number(history[history.length - 1].totalUsd) : null;
+        return Response.json({ ok: true, history, firstValue: first, latestValue: latest, changeUsd: first === null ? null : latest - first, changePercent: first > 0 ? ((latest - first) / first) * 100 : null });
+      } catch (error) {
+        console.error("Portfolio analytics error", error?.message || error);
+        return Response.json({ error: "Unable to load portfolio analytics" }, { status: 500 });
+      }
+    }
+
     if (url.pathname === "/api/dashboard" && request.method === "POST") {
       try {
         const { initData } = await request.json();
@@ -419,6 +440,7 @@ export default {
         }
       });
       console.log("[CRON] Solana monitoring finished", runId, "durationMs", Date.now() - startedAt);
+      try { await recordPortfolioSnapshot(env); } catch (error) { console.error("[CRON] Portfolio snapshot failed", error?.message || error); }
       const statusKey = "monitoring:last-run";
       const previousStatus = await env.CRYPTO_TRACKER_KV.get(statusKey);
       const previousTime = previousStatus ? Number(JSON.parse(previousStatus).timestamp || 0) : 0;
@@ -432,6 +454,23 @@ export default {
     })());
   },
 };
+
+async function recordPortfolioSnapshot(env) {
+  const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+  if (!wallets.length) return;
+  const day = new Date().toISOString().slice(0, 10);
+  const key = "portfolio-snapshot:" + day;
+  if (await env.CRYPTO_TRACKER_KV.get(key)) return;
+  const market = await getMarketPrices(env);
+  if (!market.prices) return;
+  let sol = 0, usdt = 0, usdc = 0;
+  for (const wallet of wallets) {
+    const [native, tokens] = await Promise.all([getNativeBalance(wallet, env), getSolTokenBalances(wallet.address, env)]);
+    sol += Number(native || 0); usdt += Number(tokens.USDT.amount || 0); usdc += Number(tokens.USDC.amount || 0);
+  }
+  const totalUsd = sol * market.prices.sol + usdt * market.prices.usdt + usdc * market.prices.usdc;
+  await env.CRYPTO_TRACKER_KV.put(key, JSON.stringify({ date: day, timestamp: Date.now(), totalUsd, sol, usdt, usdc, walletCount: wallets.length, prices: market.prices }), { expirationTtl: 7776000 });
+}
 
 const MINI_APP_HTML = `<!doctype html>
 <html lang="en"><head>
@@ -460,6 +499,12 @@ h1{font-size:12px;color:var(--muted);letter-spacing:1.4px;font-weight:700;margin
 <div class="sectionhead"><h2>YOUR WALLETS</h2><button class="btn" data-refresh="dashboard">↻ Refresh</button></div><div id="dashboardWallets" class="loading">Loading wallets…</div>
 <div class="sectionhead"><h2>RECENT TRANSACTIONS</h2><button class="btn" data-refresh="recent">↻ Refresh</button></div>
 <div id="recentAlerts" class="loading">Loading recent alerts…</div><div id="recentHistoryNote" class="muted" style="margin:8px 2px 18px">Last 20 days · Tap Refresh to load history.</div>
+</section>
+<section id="analytics" class="page">
+<div class="sectionhead"><div><h2>PORTFOLIO ANALYTICS</h2><div class="muted">Daily snapshots · 90-day history</div></div><button class="btn" data-refresh="analytics">↻ Refresh</button></div>
+<div class="wallet-summary"><div><span>LATEST VALUE</span><b id="analyticsLatest">—</b></div><div><span>CHANGE</span><b id="analyticsChange">—</b></div><div><span>DATA POINTS</span><b id="analyticsCount">0</b></div></div>
+<div class="card"><div class="sectionhead" style="margin-top:4px"><h2>VALUE HISTORY</h2></div><div id="analyticsChart" class="loading">Loading portfolio history…</div><div id="analyticsNote" class="muted" style="margin-top:10px">A daily snapshot is recorded automatically.</div></div>
+<div class="sectionhead"><h2>DAILY BREAKDOWN</h2></div><div id="analyticsHistory" class="loading">Loading history…</div>
 </section>
 <section id="wallets" class="page">
 <div class="sectionhead"><div><h2>WALLET DIRECTORY</h2><div class="muted" id="walletCount">Loading tracked wallets…</div></div><button class="btn" data-refresh="wallets">↻ Refresh</button></div>
@@ -500,7 +545,7 @@ h1{font-size:12px;color:var(--muted);letter-spacing:1.4px;font-weight:700;margin
 <button id="saveSmartAlert" class="btn primary full">Save smart alert rules</button><div id="smartAlertStatus" class="muted" style="margin-top:10px">Smart filter is off.</div>
 </div></section>
 <section id="settings" class="page"><h1>SETTINGS</h1><div class="card"><div class="settingrow"><div><div class="walletname">Network</div><div class="muted">Solana Mainnet</div></div><span class="hint">ACTIVE</span></div><div class="settingrow"><div><div class="walletname">Monitored assets</div><div class="muted">SOL · USDT · USDC</div></div></div><div class="settingrow"><div><div class="walletname">Refresh interval</div><div class="muted">60 seconds</div></div></div><div class="settingrow"><div><div class="walletname">Security</div><div class="muted">Telegram account verification</div></div><span class="hint">ON</span></div></div></section>
-<nav><button class="active" data-page="dashboard"><i>▦</i>Home</button><button data-page="wallets"><i>◉</i>Wallets</button><button data-page="activity"><i>⇄</i>Activity</button><button data-page="alerts"><i>♧</i>Alerts</button><button data-page="settings"><i>⚙</i>Settings</button></nav>
+<nav style="grid-template-columns:repeat(6,1fr)"><button class="active" data-page="dashboard"><i>▦</i>Home</button><button data-page="analytics"><i>▥</i>Analytics</button><button data-page="wallets"><i>◉</i>Wallets</button><button data-page="activity"><i>⇄</i>Activity</button><button data-page="alerts"><i>♧</i>Alerts</button><button data-page="settings"><i>⚙</i>Settings</button></nav>
 <script>
 "use strict";
 const tg=window.Telegram&&window.Telegram.WebApp;
@@ -635,6 +680,1989 @@ async function loadNotificationSetting(){try{const d=await api("/api/dashboard")
 window.counterpartyLabels={};
 async function loadCounterpartyLabels(){try{const data=await api("/api/counterparty-labels");window.counterpartyLabels=data.labels||{};}catch(error){console.warn("Counterparty labels unavailable",error);}}
 loadCounterpartyLabels();
+async function loadAnalytics(){
+ const chart=document.getElementById("analyticsChart"),list=document.getElementById("analyticsHistory");
+ if(!chart||!list)return;
+ chart.textContent="Loading portfolio history…";list.textContent="Loading history…";
+ try{
+  const data=await api("/api/analytics"),items=data.history||[];
+  document.getElementById("analyticsCount").textContent=String(items.length);
+  document.getElementById("analyticsLatest").textContent=data.latestValue===null?"—":"$"+Number(data.latestValue).toLocaleString("en-US",{maximumFractionDigits:2});
+  const change=document.getElementById("analyticsChange");
+  change.textContent=data.changeUsd===null?"—":(data.changeUsd>=0?"+":"−")+"$"+Math.abs(data.changeUsd).toLocaleString("en-US",{maximumFractionDigits:2})+(data.changePercent===null?"":" ("+(data.changePercent>=0?"+":"")+data.changePercent.toFixed(2)+"%)");
+  if(!items.length){chart.innerHTML='<div class="empty">No snapshots yet. The first snapshot is recorded by the next scheduled scan.</div>';list.innerHTML="";document.getElementById("analyticsNote").textContent="History begins with the first successful daily snapshot.";return;}
+  const recent=items.slice(-30),values=recent.map(x=>Number(x.totalUsd)||0),max=Math.max(...values,1);
+  chart.innerHTML='<div style="height:150px;display:flex;align-items:flex-end;gap:4px;border-bottom:1px solid #26364d;padding:8px 0">'+recent.map(x=>'<div title="'+esc(x.date)+' · document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===button));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===button.dataset.page));if(button.dataset.page==="activity")loadActivity();if(button.dataset.page==="analytics")loadAnalytics();if(button.dataset.page==="wallets")loadDashboard();}));
+document.addEventListener("click",event=>{const copy=event.target.closest("[data-copy]");if(copy){const address=copy.dataset.copy;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(address).then(()=>{copy.textContent="Copied";setTimeout(()=>copy.textContent="Copy address",1400);}).catch(()=>window.prompt("Copy wallet address",address));}else{window.prompt("Copy wallet address",address);}return;}const remove=event.target.closest("[data-remove]");if(remove){removeWallet(remove.dataset.remove);return;}const wallet=event.target.closest("[data-wallet]");if(wallet){openWalletDetails(wallet.dataset.wallet);return;}const profileButton=event.target.closest("[data-profile-address]");if(profileButton){openCounterpartyProfile(profileButton.dataset.profileAddress);return;}const closeProfile=event.target.closest("[data-close-profile]");if(closeProfile){const p=document.getElementById("counterpartyProfile");if(p)p.style.display="none";return;}const identifyButton=event.target.closest("[data-identify-address]");if(identifyButton){const address=identifyButton.dataset.identifyAddress;identifyButton.disabled=true;identifyButton.textContent="Checking…";api("/api/counterparty-labels",{action:"identify",address}).then(result=>{if(result.label){window.counterpartyLabels[address]=result.label;window.alert("Identified: "+result.label.label+" ("+result.label.category+")");}else{window.alert("No verified public label found for this address.");}renderActivity();}).catch(e=>window.alert(e.message)).finally(()=>{identifyButton.disabled=false;identifyButton.textContent="Identify";});return;}const labelButton=event.target.closest("[data-label-address]");if(labelButton){const address=labelButton.dataset.labelAddress;const current=window.counterpartyLabels[address]||{};const label=window.prompt("Name this counterparty",current.label||"");if(label&&label.trim()){const category=window.prompt("Category: exchange, casino, defi, payment, personal or other",current.category||"other")||"other";api("/api/counterparty-labels",{action:"save",address,label:label.trim(),category}).then(()=>loadCounterpartyLabels().then(renderActivity)).catch(e=>window.alert(e.message));}return;}const refresh=event.target.closest("[data-refresh]");if(refresh){if(refresh.dataset.refresh==="analytics")loadAnalytics();else if(refresh.dataset.refresh==="activity")loadActivity();else if(refresh.dataset.refresh==="recent")loadRecentAlerts(true);else loadDashboard();}});
+document.getElementById("backToWallets").addEventListener("click",()=>{document.querySelectorAll(".page").forEach(p=>p.classList.toggle("active",p.id==="wallets"));document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("active",b.dataset.page==="wallets"));});
+document.getElementById("refreshWalletActivity").addEventListener("click",()=>{const active=document.getElementById("walletDetailCard").querySelector("[data-wallet]");if(active)openWalletDetails(active.dataset.wallet);});
+document.getElementById("walletSearch").addEventListener("input",renderManagedWallets);
+document.getElementById("walletSort").addEventListener("change",renderManagedWallets);
+document.getElementById("toggleAddWallet").addEventListener("click",()=>{const body=document.getElementById("walletAddForm"),collapsed=body.classList.toggle("collapsed");document.getElementById("toggleAddWallet").setAttribute("aria-expanded",String(!collapsed));document.getElementById("addChevron").textContent=collapsed?"+":"−";});
+document.getElementById("addWalletButton").addEventListener("click",addWallet);
+document.getElementById("notifyToggle").addEventListener("change",saveNotifications);
+async function loadSmartAlertRule(){
+ try {
+  const data=await api("/api/manage",{action:"get-smart-alert"}),r=data.rule||{};
+  document.getElementById("smartAlertEnabled").checked=!!r.enabled;
+  document.getElementById("smartAlertAsset").value=r.asset||"all";
+  document.getElementById("smartAlertDirection").value=r.direction||"all";
+  document.getElementById("smartAlertWallet").value=r.walletId||"all";
+  document.getElementById("smartAlertMinimum").value=Number(r.minUsd||0);
+  document.getElementById("smartAlertStatus").textContent=r.enabled?"Smart filter is active.":"Smart filter is off.";
+ } catch(e) { document.getElementById("smartAlertStatus").textContent=e.message; }
+}
+async function saveSmartAlertRule(){
+ const button=document.getElementById("saveSmartAlert"),status=document.getElementById("smartAlertStatus");
+ button.disabled=true;status.textContent="Saving…";
+ const rule={enabled:document.getElementById("smartAlertEnabled").checked,asset:document.getElementById("smartAlertAsset").value,direction:document.getElementById("smartAlertDirection").value,walletId:document.getElementById("smartAlertWallet").value,minUsd:document.getElementById("smartAlertMinimum").value};
+ try { const result=await api("/api/manage",{action:"save-smart-alert",rule});status.textContent=result.rule.enabled?"Smart alert rules saved and active.":"Rules saved. Smart filter is off."; }
+ catch(e) { status.textContent="Could not save: "+e.message; }
+ finally { button.disabled=false; }
+}
+document.getElementById("saveSmartAlert").addEventListener("click",saveSmartAlertRule);
+
+window.addEventListener("error",event=>{const el=document.getElementById("dashboardWallets");if(el)el.innerHTML='<div class="error">App error: '+esc(event.message)+'</div>';});
+loadDashboard().then(loadSmartAlertRule);loadNotificationSetting();setInterval(loadDashboard,60000);
+</script></body></html>`; 
+
+async function handleTelegramUpdate(update, env) {
+  const callback = update.callback_query;
+  if (callback) {
+    if (!env.TELEGRAM_USER_ID || String(callback.from?.id) !== String(env.TELEGRAM_USER_ID)) return;
+    await answerTelegramCallback(env, callback.id);
+    const chatId = callback.message?.chat?.id;
+    const messageId = callback.message?.message_id;
+    if (!chatId || !messageId) return;
+    let body = premiumWelcome();
+    if (callback.data === "home") {
+      body = premiumWelcome();
+    } else if (callback.data === "wallets") {
+      const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+      body = "◉  MY WALLETS\n\n" + (wallets.length ? wallets.map(w => "▰  " + w.label + "\n" + w.address + "\nWallet ID: " + w.id).join("\n\n") : "No Solana wallets added yet.\n\nUse /addwallet to add your first wallet.");
+    } else if (callback.data === "alerts") {
+      const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+      body = "◈  ALERTS & MONITORING\n\n" + (wallets.length ? wallets.map(w => "●  " + w.label + "\nSOL  ·  USDT  ·  USDC\nMonitoring enabled").join("\n\n") : "No wallets are being monitored.");
+    } else if (callback.data === "test") {
+      body = "✓  TEST NOTIFICATION\n\nTelegram notifications are working correctly.\n\nYour alert channel is ready.";
+    } else if (callback.data === "dashboard") {
+      const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+      const lines = [];
+      for (const wallet of wallets) {
+        const native = await getNativeBalance(wallet, env);
+        const tokens = await getSolTokenBalances(wallet.address, env);
+        lines.push("▰  " + wallet.label + "\n\n◎  SOL       " + formatAmount(Number(native)) + "\n₮  USDT    " + formatAmount(tokens.USDT.amount) + "\n◉  USDC    " + formatAmount(tokens.USDC.amount));
+      }
+      body = "▦  PORTFOLIO DASHBOARD\n\n" + (lines.length ? lines.join("\n\n────────────\n\n") : "No wallets added yet.\n\nUse /addwallet to get started.");
+    }
+    await editTelegramMessage(env, chatId, messageId, body, submenuKeyboard());
+    return;
+  }
+  const msg = update.message;
+  if (!msg?.text || !msg.chat?.id) return;
+
+  // Only the configured Telegram user can control this bot.
+  if (!env.TELEGRAM_USER_ID || String(msg.from?.id) !== String(env.TELEGRAM_USER_ID)) return;
+
+  const chatId = msg.chat.id;
+  const parts = msg.text.trim().split(/\s+/);
+  const command = parts[0].toLowerCase();
+
+  if (command === "/start" || command === "/help" || command === "/menu") {
+    await setTelegramMiniAppMenu(env, chatId);
+    return sendTelegram(env, chatId, premiumWelcome(), mainMenuKeyboard());
+  }
+
+  if (command === "/test") {
+    return sendTelegram(env, chatId,
+      "✅ Testvarsel fra Crypto Wallet Tracker\nTelegram-varsler fungerer som de skal.");
+  }
+
+  if (command === "/simulatetx") {
+    const walletLabel = "DEMO WALLET (SIMULERT)";
+    await sendTelegram(env, chatId,
+      "🧪 SIMULERT TRANSAKSJON — INCOMING USDT\n\nWallet\n" + walletLabel +
+      "\n\nAmount\n+25.00 USDT\n\nNetwork\nSolana\n\nDette er kun en test. Ingen ekte transaksjon eller saldoendring.");
+    return sendTelegram(env, chatId,
+      "🧪 SIMULERT TRANSAKSJON — OUTGOING USDC\n\nWallet\n" + walletLabel +
+      "\n\nAmount\n-10.00 USDC\n\nNetwork\nSolana\n\nDette er kun en test. Ingen ekte transaksjon eller saldoendring.");
+  }
+
+  if (command === "/testsmartalert") {
+    try {
+      const rawRule = await env.CRYPTO_TRACKER_KV.get("smart-alert-rule:" + env.TELEGRAM_USER_ID);
+      let rule = null;
+      try { rule = rawRule ? JSON.parse(rawRule) : null; } catch {}
+      if (!rule) {
+        return sendTelegram(env, chatId,
+          "⚠️ SMART ALERT-TEST\n\nIngen lagrede Smart Alert-regler funnet. Åpne Mini App → Alerts, lagre reglene og prøv igjen.");
+      }
+      const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+      const selectedWallet = rule.walletId && rule.walletId !== "all"
+        ? wallets.find(w => w.id === rule.walletId)
+        : (wallets[0] || { id: "DEMO", label: "DEMO WALLET (SIMULERT)" });
+      if (!selectedWallet) {
+        return sendTelegram(env, chatId,
+          "⚠️ SMART ALERT-TEST\n\nDen valgte lommeboken finnes ikke lenger. Velg en gyldig lommebok i Alerts og lagre på nytt.");
+      }
+      const otherWallet = { id: "__smart_test_other__", label: "OTHER TEST WALLET" };
+      const cases = [
+        { name: "USDT incoming 25 USD", wallet: selectedWallet, symbol: "USDT", direction: "incoming", amount: 25 },
+        { name: "USDT outgoing 25 USD", wallet: selectedWallet, symbol: "USDT", direction: "outgoing", amount: 25 },
+        { name: "USDC incoming 25 USD", wallet: selectedWallet, symbol: "USDC", direction: "incoming", amount: 25 },
+        { name: "USDT incoming 5 USD", wallet: selectedWallet, symbol: "USDT", direction: "incoming", amount: 5 },
+        { name: "USDT incoming 25 USD (other wallet)", wallet: otherWallet, symbol: "USDT", direction: "incoming", amount: 25 }
+      ];
+      const results = [];
+      for (const test of cases) {
+        const allowed = await smartAlertAllows(env, env.TELEGRAM_USER_ID, test.wallet, test.symbol, test.direction, test.amount);
+        results.push((allowed ? "✅ ALLOWED  " : "⛔ BLOCKED  ") + test.name);
+      }
+      return sendTelegram(env, chatId,
+        "🧪 SMART ALERT FILTER TEST\n\nSaved rule\n" +
+        (rule.enabled ? "ON" : "OFF") + " · " + (rule.asset || "all") + " · " +
+        (rule.direction || "all") + " · min $" + Number(rule.minUsd || 0).toFixed(2) +
+        "\nWallet: " + (rule.walletId === "all" ? "All wallets" : selectedWallet.label) +
+        "\n\nSIMULATED CASES\n" + results.join("\n") +
+        "\n\nRead-only test: no real transactions, Telegram alerts to other users, wallet changes or balance changes.");
+    } catch (error) {
+      console.error("Smart alert test failed", error?.message || error);
+      return sendTelegram(env, chatId,
+        "❌ SMART ALERT-TEST FEILET\n\n" + (error?.message || "Ukjent feil") +
+        "\n\nIngen lommebok eller saldo er endret.");
+    }
+  }
+
+  if (command === "/testpublic") {
+    // Read-only test of the live token scanner against the first registered Solana watchlist wallet.
+    // Uses real RPC signatures/transactions and the exact analyzer used by cron; no KV writes.
+    try {
+      const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+      if (!wallets.length) {
+        return sendTelegram(env, chatId, "Ingen Solana-lommebøker finnes i watchlisten. Legg til en offentlig adresse først.");
+      }
+      const wallet = wallets[0];
+      const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+      const results = [];
+
+      for (const [symbol, token] of Object.entries(SOL_TOKENS)) {
+        const tokenAccounts = await getSolTokenAccounts(wallet.address, token, env);
+        const addresses = [...new Set([wallet.address, ...tokenAccounts])];
+        let signatureCount = 0;
+        let transactionCount = 0;
+        const detected = [];
+
+        for (const address of addresses) {
+          const signatures = await getSolSignatures(address, env, 5);
+          signatureCount += signatures.length;
+          if (!signatures.length) continue;
+
+          const analysis = await analyzeSolanaTokenBatch({
+            wallet,
+            token,
+            signatures,
+            cursor: "NONE",
+            notificationsEnabled: true,
+            getTransaction: async signature => {
+              const tx = await rpcCall(rpc, "getTransaction", [signature, {
+                encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0
+              }]);
+              if (tx?.meta) transactionCount++;
+              return tx;
+            },
+            isDuplicate: async () => false
+          });
+          detected.push(...analysis.alerts);
+        }
+
+        results.push({
+          symbol,
+          addresses: addresses.length,
+          signatures: signatureCount,
+          transactions: transactionCount,
+          changes: detected.length,
+          latestChange: detected.length ? detected[detected.length - 1] : null
+        });
+      }
+
+      const lines = results.map(result => {
+        const latest = result.latestChange;
+        const changeText = latest
+          ? (latest.deltaRaw > 0n ? "INCOMING +" : "OUTGOING ") +
+            formatAmount(Math.abs(Number(latest.deltaRaw)) / (10 ** SOL_TOKENS[result.symbol].decimals)) + " " + result.symbol
+          : "Ingen tokenendring funnet i de siste signaturene";
+        return result.symbol + "\nAdresser undersøkt: " + result.addresses +
+          "\nSignaturer hentet: " + result.signatures +
+          "\nTransaksjoner lest: " + result.transactions +
+          "\nTokenendringer funnet: " + result.changes +
+          "\nSiste endring: " + changeText;
+      });
+
+      return sendTelegram(env, chatId,
+        "🔬 OFFENTLIG LOMMEBOK — LIVE SKANNETEST\n\nWallet\n" + wallet.label +
+        "\nAdresse\n" + wallet.address +
+        "\n\n" + lines.join("\n\n────────────\n\n") +
+        "\n\nBrukte ekte RPC-data og samme analysefunksjon som cron. Kun lesetilgang; ingen KV- eller saldoendringer.");
+    } catch (error) {
+      console.error("Public wallet scan test failed", error?.message || error);
+      return sendTelegram(env, chatId,
+        "❌ OFFENTLIG LOMMEBOK-TEST FEILET\n\n" + (error?.message || "Ukjent RPC-feil") +
+        "\n\nIngen lommebok eller saldo er endret.");
+    }
+  }
+
+  if (command === "/testrpc") {
+    // Read-only live RPC check against the public USDC mint; no wallet is modified.
+    try {
+      const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+      const mint = SOL_TOKENS.USDC.mint;
+      const slot = await rpcCall(rpc, "getSlot", [{ commitment: "confirmed" }]);
+      const supply = await rpcCall(rpc, "getTokenSupply", [mint, { commitment: "confirmed" }]);
+      const signatures = await rpcCall(rpc, "getSignaturesForAddress", [mint, { limit: 1, commitment: "confirmed" }]);
+      let transactionStatus = "INGEN NYLIG SIGNATUR";
+      if (signatures.length) {
+        const tx = await rpcCall(rpc, "getTransaction", [signatures[0].signature, {
+          encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0
+        }]);
+        transactionStatus = tx && tx.meta ? "TRANSAKSJONSDATA MOTTATT" : "SIGNATUR FUNNET, MEN TRANSAKSJONSDATA MANGLER";
+      }
+
+      return sendTelegram(env, chatId,
+        "🔎 LIVE SOLANA RPC-TEST\n\n" +
+        "RPC-tilkobling: OK\n" +
+        "Siste bekreftede slot: " + slot + "\n" +
+        "USDC token supply: " + formatAmount(Number(supply.value.amount) / (10 ** supply.value.decimals)) + " USDC\n" +
+        "Signaturer funnet: " + signatures.length + "\n" +
+        "Transaksjonsoppslag: " + transactionStatus +
+        "\n\nKun lesetilgang mot offentlig USDC mint. Ingen lommebok eller saldo er endret.");
+    } catch (error) {
+      console.error("Live RPC test failed", error?.message || error);
+      return sendTelegram(env, chatId,
+        "❌ LIVE SOLANA RPC-TEST FEILET\n\n" + (error?.message || "Ukjent RPC-feil") +
+        "\n\nIngen lommebok eller saldo er endret.");
+    }
+  }
+
+  if (command === "/testscan") {
+    // Uses the same signature selection and token-delta analyzer as the live scanner.
+    // All state is isolated under testscan: keys; mocked RPC data only.
+    const testPrefix = "testscan:" + env.TELEGRAM_USER_ID + ":";
+    const cursorKey = testPrefix + "cursor";
+    const simulatedSignature = "SIM_" + crypto.randomUUID();
+    const dedupeKey = testPrefix + "tx:" + simulatedSignature;
+    const testWallet = { id: "DEMO", address: "DemoOwner111111111111111111111111111111111", label: "DEMO WALLET (SIMULERT)" };
+    const testToken = { mint: "DemoMint111111111111111111111111111111111", decimals: 6 };
+    const simulatedSignatures = [{ signature: simulatedSignature, err: null }];
+    const simulatedTransaction = {
+      meta: {
+        preTokenBalances: [{ mint: testToken.mint, owner: testWallet.address, uiTokenAmount: { amount: "0" } }],
+        postTokenBalances: [{ mint: testToken.mint, owner: testWallet.address, uiTokenAmount: { amount: "1230000" } }]
+      }
+    };
+    const previousCursor = await env.CRYPTO_TRACKER_KV.get(cursorKey);
+    const analysis = await analyzeSolanaTokenBatch({
+      wallet: testWallet,
+      token: testToken,
+      signatures: simulatedSignatures,
+      cursor: previousCursor,
+      notificationsEnabled: true,
+      getTransaction: async () => simulatedTransaction,
+      isDuplicate: async () => !!(await env.CRYPTO_TRACKER_KV.get(dedupeKey))
+    });
+    const alert = analysis.alerts[0];
+    if (alert) {
+      await sendTelegram(env, chatId,
+        "🧪 TESTSCAN — TRANSAKSJON OPPDAGET\n\nWallet\n" + testWallet.label +
+        "\n\nAmount\n+" + formatAmount(Number(alert.deltaRaw) / (10 ** testToken.decimals)) +
+        " DEMO TOKEN\n\nDette er simulerte RPC-data. Ingen ekte transaksjon eller saldoendring.");
+      await env.CRYPTO_TRACKER_KV.put(dedupeKey, "1", { expirationTtl: 86400 });
+    }
+    if (analysis.nextCursor && analysis.nextCursor !== previousCursor) {
+      await env.CRYPTO_TRACKER_KV.put(cursorKey, analysis.nextCursor, { expirationTtl: 86400 });
+    }
+
+    // Replay the same signature through the production analyzer to check cursor + dedupe.
+    const replayCursor = await env.CRYPTO_TRACKER_KV.get(cursorKey);
+    const replay = await analyzeSolanaTokenBatch({
+      wallet: testWallet,
+      token: testToken,
+      signatures: simulatedSignatures,
+      cursor: replayCursor,
+      notificationsEnabled: true,
+      getTransaction: async () => simulatedTransaction,
+      isDuplicate: async () => !!(await env.CRYPTO_TRACKER_KV.get(dedupeKey))
+    });
+
+    return sendTelegram(env, chatId,
+      "🧪 TESTSCAN RESULTAT (LIVE ANALYSER)\n\n" +
+      "Transaksjon oppdaget: " + (analysis.alerts.length ? "JA" : "NEI") + "\n" +
+      "Testvarsel sendt: " + (alert ? "JA" : "NEI") + "\n" +
+      "Cursor oppdatert: " + (replayCursor === simulatedSignature ? "JA" : "NEI") + "\n" +
+      "Duplikat blokkert ved replay: " + (!replay.alerts.length ? "JA" : "NEI") +
+      "\n\nSamme analysefunksjon som live-skanneren. Kun isolerte testnøkler og simulerte RPC-data.");
+  }
+
+  if (command === "/addwallet") {
+    if (!parts[1]) return sendTelegram(env, chatId, "Usage: /addwallet <address> [sol|btc|tron|eth|bsc] [name]");
+    const address = parts[1];
+    let chain = (parts[2] || "").toLowerCase();
+    let labelParts = parts.slice(3);
+    if (!chain || !CHAINS[chain]) {
+      if (validAddress("sol", address)) chain = "sol";
+      else if (validAddress("btc", address)) chain = "btc";
+      else if (validAddress("tron", address)) chain = "tron";
+      else if (validAddress("eth", address)) chain = "eth";
+      else return sendTelegram(env, chatId, "I could not identify that address. Add the network: /addwallet <address> sol|btc|tron|eth|bsc");
+    }
+    if (!validAddress(chain, address)) return sendTelegram(env, chatId, "That address does not look valid for " + CHAINS[chain].name + ".");
+    const id = crypto.randomUUID().slice(0, 8);
+    const label = labelParts.join(" ") || address.slice(0, 8) + "…";
+    const record = { id, chain, address, label, createdAt: new Date().toISOString() };
+    await env.CRYPTO_TRACKER_KV.put("wallet:" + id, JSON.stringify(record));
+    let reply = "Wallet added: " + label + " (" + CHAINS[chain].name + ")\nID: " + id;
+    if (chain === "sol") {
+      try {
+        const balances = await getSolTokenBalances(address, env);
+        await saveSolTokenBaselines(record, balances, env);
+        await initializeSolTokenCursors(record, env);
+        reply += "\nSolana monitoring enabled. USDT: " + formatAmount(balances.USDT.amount) + ", USDC: " + formatAmount(balances.USDC.amount);
+      } catch (error) {
+        reply += "\nToken setup pending; native SOL monitoring is active. Use /watchtokens " + id + " later. Error: " + (error?.message || "RPC error");
+        console.error("Automatic Solana token setup failed", error?.message || error);
+      }
+    }
+    return sendTelegram(env, chatId, reply);
+  }
+
+  if (command === "/add") {
+    if (parts.length < 3 || !CHAINS[parts[1].toLowerCase()]) {
+      return sendTelegram(env, chatId, "Usage: /add <eth|bsc|tron|btc|sol> <address> [label]");
+    }
+
+    const chain = parts[1].toLowerCase();
+    const address = parts[2];
+    if (!validAddress(chain, address)) {
+      return sendTelegram(env, chatId, "Address format does not look valid for that network.");
+    }
+
+    const id = crypto.randomUUID().slice(0, 8);
+    const label = parts.slice(3).join(" ") || address.slice(0, 10);
+    const record = { id, chain, address, label, createdAt: new Date().toISOString() };
+    await env.CRYPTO_TRACKER_KV.put("wallet:" + id, JSON.stringify(record));
+    return sendTelegram(env, chatId,
+      `Added ${label} (${CHAINS[chain].name}). Its current balance will be saved on the next scan.`);
+  }
+
+  if (command === "/status") {
+    const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+    if (!wallets.length) return sendTelegram(env, chatId, "No Solana wallets registered. Add one with /addwallet <address> sol.");
+    const lines = [];
+    for (const wallet of wallets) {
+      let nativeStatus = "Native balance monitoring: active";
+      let tokenStatus = "Solana USDT + USDC monitoring: not enabled";
+      try {
+        const native = await getNativeBalance(wallet, env);
+        nativeStatus = native === null ? "Native balance: unavailable" : "Native balance: " + formatAmount(Number(native)) + " " + CHAINS[wallet.chain].symbol;
+      } catch (error) {
+        nativeStatus = "Native balance: error (" + (error?.message || "unknown") + ")";
+      }
+      try {
+        const balances = await getSolTokenBalances(wallet.address, env);
+        const usdtCursor = await env.CRYPTO_TRACKER_KV.get("soltok-sig:" + wallet.id + ":USDT:" + wallet.address);
+        const usdcCursor = await env.CRYPTO_TRACKER_KV.get("soltok-sig:" + wallet.id + ":USDC:" + wallet.address);
+        tokenStatus = "USDT: " + formatAmount(balances.USDT.amount) + " (" + (usdtCursor !== null ? "initialized" : "not initialized") + ")" +
+          "\nUSDC: " + formatAmount(balances.USDC.amount) + " (" + (usdcCursor !== null ? "initialized" : "not initialized") + ")";
+      } catch (error) {
+        tokenStatus = "Token lookup error (" + (error?.message || "unknown") + ")";
+      }
+      lines.push(wallet.label + " (" + wallet.chain + ")\nID: " + wallet.id + "\n" + nativeStatus + "\n" + tokenStatus);
+    }
+    return sendTelegram(env, chatId, "WalletTracker status\n\n" + lines.join("\n\n"));
+  }
+
+  if (command === "/balance") {
+    const wallets = await getWallets(env);
+    const selected = parts[1] ? wallets.filter(w => w.id === parts[1]) : wallets;
+    if (!selected.length) {
+      return sendTelegram(env, chatId, parts[1] ? "Wallet ID not found." : "No wallets added yet. Use /add first.");
+    }
+
+    const lines = [];
+    for (const wallet of selected) {
+      try {
+        const balance = await getNativeBalance(wallet, env);
+        if (balance === null) {
+          lines.push(wallet.label + ": balance unavailable");
+          continue;
+        }
+        await env.CRYPTO_TRACKER_KV.put("balance:" + wallet.id, balance);
+        lines.push(wallet.label + " (" + wallet.chain + ")\n" +
+          formatAmount(Number(balance)) + " " + CHAINS[wallet.chain].symbol +
+          "\nID: " + wallet.id);
+      } catch (error) {
+        console.error("Balance lookup failed for", wallet.id, error?.message || error);
+        lines.push(wallet.label + ": lookup failed (" + (error?.message || "unknown error") + ")");
+      }
+    }
+    return sendTelegram(env, chatId, lines.join("\n\n"));
+  }
+
+  if (command === "/watchtokens") {
+    if (!parts[1]) return sendTelegram(env, chatId, "Usage: /watchtokens <wallet-id>");
+    const wallet = (await getWallets(env)).find(w => w.id === parts[1] && w.chain === "sol");
+    if (!wallet) return sendTelegram(env, chatId, "Solana wallet ID not found. Use /wallets.");
+    try {
+      const balances = await getSolTokenBalances(wallet.address, env);
+      await saveSolTokenBaselines(wallet, balances, env);
+      await initializeSolTokenCursors(wallet, env);
+      return sendTelegram(env, chatId, "Solana token monitoring enabled for " + wallet.label +
+        "\nUSDT: " + formatAmount(balances.USDT.amount) +
+        "\nUSDC: " + formatAmount(balances.USDC.amount) +
+        "\nSOL monitoring is active too. Token alerts start from now.");
+    } catch (error) {
+      console.error("Solana token setup failed", error?.message || error);
+      return sendTelegram(env, chatId, "Could not initialize Solana USDT + USDC monitoring: " + (error?.message || "unknown RPC error"));
+    }
+  }
+
+  if (command === "/tokens" || command === "/usdt") {
+    const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+    const tracked = [];
+    for (const wallet of wallets) {
+      try {
+        const balances = await getSolTokenBalances(wallet.address, env);
+        tracked.push(wallet.label + "\nSOL: " + formatAmount(Number(await getNativeBalance(wallet, env))) +
+          "\nUSDT: " + formatAmount(balances.USDT.amount) +
+          "\nUSDC: " + formatAmount(balances.USDC.amount) +
+          "\nWallet ID: " + wallet.id);
+      } catch (error) { tracked.push(wallet.label + ": lookup failed (" + (error?.message || "unknown") + ")"); }
+    }
+    return sendTelegram(env, chatId, tracked.length ? tracked.join("\n\n") : "No Solana wallets registered.");
+  }
+
+  if (command === "/wallets" || command === "/list") {
+    const wallets = await getWallets(env);
+    if (!wallets.length) {
+      return sendTelegram(env, chatId, "No wallets added yet. Use /add <chain> <address> [label].");
+    }
+    return sendTelegram(env, chatId,
+      wallets.map(w => `${w.id} — ${w.label} (${w.chain})\n${w.address}`).join("\n\n"));
+  }
+
+  if (command === "/remove") {
+    if (!parts[1]) return sendTelegram(env, chatId, "Usage: /remove <id>");
+    const key = "wallet:" + parts[1];
+    if (!(await env.CRYPTO_TRACKER_KV.get(key))) {
+      return sendTelegram(env, chatId, "Wallet ID not found.");
+    }
+    await env.CRYPTO_TRACKER_KV.delete(key);
+    await env.CRYPTO_TRACKER_KV.delete("balance:" + parts[1]);
+    return sendTelegram(env, chatId, "Wallet removed.");
+  }
+
+  return sendTelegram(env, chatId, "Unknown command. Send /help.");
+}
+
+function validAddress(chain, address) {
+  if (chain === "eth" || chain === "bsc") return /^0x[a-fA-F0-9]{40}$/.test(address);
+  if (chain === "btc") return /^(bc1[ac-hj-np-z02-9]{11,71}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})$/.test(address);
+  if (chain === "tron") return /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(address);
+  if (chain === "sol") return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address);
+  return false;
+}
+
+async function getWallets(env) {
+  const listing = await env.CRYPTO_TRACKER_KV.list({ prefix: "wallet:" });
+  const wallets = [];
+  for (const key of listing.keys) {
+    const value = await env.CRYPTO_TRACKER_KV.get(key.name);
+    if (value) wallets.push(JSON.parse(value));
+  }
+  return wallets;
+}
+
+async function checkAllWallets(env) {
+  const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+  for (const wallet of wallets) {
+    try {
+      const balance = await getNativeBalance(wallet, env);
+      if (balance === null) continue;
+
+      const key = "balance:" + wallet.id;
+      const previous = await env.CRYPTO_TRACKER_KV.get(key);
+      if (previous !== String(balance)) {
+        await env.CRYPTO_TRACKER_KV.put(key, balance);
+      }
+
+      // First scan establishes a baseline; subsequent scans notify on change.
+      const notificationsEnabled = (await env.CRYPTO_TRACKER_KV.get("notifications:" + env.TELEGRAM_USER_ID)) !== "off";
+      if (notificationsEnabled && previous !== null && previous !== balance) {
+        const delta = Number(balance) - Number(previous);
+        const direction = delta > 0 ? "incoming" : "outgoing";
+        if (await smartAlertAllows(env, env.TELEGRAM_USER_ID, wallet, "SOL", direction, Math.abs(delta))) {
+        await sendTelegram(env, env.TELEGRAM_USER_ID,
+          `${delta > 0 ? "↗  INCOMING" : "↘  OUTGOING"} SOL\n\nWallet\n${wallet.label}\n\nAmount\n${delta > 0 ? "+" : ""}${formatAmount(delta)} SOL\n\nNew balance\n${formatAmount(Number(balance))} SOL\n\nNetwork\nSolana`);
+        const alertId = crypto.randomUUID();
+        await env.CRYPTO_TRACKER_KV.put("activity-alert:" + alertId, JSON.stringify({
+          id: alertId, walletId: wallet.id, wallet: wallet.label,
+          timestamp: Math.floor(Date.now() / 1000), amount: Math.abs(delta),
+          symbol: "SOL", direction: delta > 0 ? "incoming" : "outgoing",
+          url: "https://solscan.io/account/" + wallet.address, source: "balance-change"
+        }));
+        }
+      }
+    } catch (error) {
+      console.error("Scan failed for", wallet.id, error?.message || error);
+    }
+  }
+}
+
+async function getSolTokenBalance(address, token, env) {
+  const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+  const result = await rpcCall(rpc, "getTokenAccountsByOwner", [address, { mint: token.mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
+  let raw = 0n;
+  for (const account of (result.value || [])) {
+    const amount = account.account?.data?.parsed?.info?.tokenAmount?.amount;
+    if (amount) raw += BigInt(amount);
+  }
+  const rawString = raw.toString();
+  return { raw: rawString, amount: Number(rawString) / (10 ** token.decimals) };
+}
+
+async function getSolTokenBalances(address, env) {
+  const balances = {};
+  for (const [symbol, token] of Object.entries(SOL_TOKENS)) {
+    balances[symbol] = await getSolTokenBalance(address, token, env);
+  }
+  return balances;
+}
+
+async function getSolTokenAccounts(address, token, env) {
+  const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+  const result = await rpcCall(rpc, "getTokenAccountsByOwner", [address, { mint: token.mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
+  return (result.value || []).map(item => item.pubkey);
+}
+
+async function getSolSignatures(address, env, limit = 50) {
+  const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+  return await rpcCall(rpc, "getSignaturesForAddress", [address, { limit, commitment: "confirmed" }]);
+}
+
+async function saveSolTokenBaselines(wallet, balances, env) {
+  for (const symbol of Object.keys(SOL_TOKENS)) {
+    const key = "soltok:" + wallet.id + ":" + symbol;
+    const current = await env.CRYPTO_TRACKER_KV.get(key);
+    if (current !== balances[symbol].raw) {
+      await env.CRYPTO_TRACKER_KV.put(key, balances[symbol].raw);
+    }
+  }
+}
+
+async function initializeSolTokenCursors(wallet, env) {
+  for (const [symbol, token] of Object.entries(SOL_TOKENS)) {
+    const tokenAccounts = await getSolTokenAccounts(wallet.address, token, env);
+    for (const address of [wallet.address, ...tokenAccounts]) {
+      const key = "soltok-sig:" + wallet.id + ":" + symbol + ":" + address;
+      const signatures = await getSolSignatures(address, env, 1);
+      await env.CRYPTO_TRACKER_KV.put(key, signatures.length ? signatures[0].signature : "NONE");
+    }
+  }
+}
+
+async function analyzeSolanaTokenBatch({ wallet, token, signatures, cursor, notificationsEnabled, getTransaction, isDuplicate }) {
+  const unseen = [];
+  for (const item of signatures) {
+    if (cursor && cursor !== "NONE" && item.signature === cursor) break;
+    unseen.push(item);
+  }
+
+  const alerts = [];
+  for (const item of unseen.reverse()) {
+    if (item.err) continue;
+    const tx = await getTransaction(item.signature);
+    if (!tx?.meta) continue;
+    const before = sumOwnedMint(tx.meta.preTokenBalances, wallet.address, token.mint);
+    const after = sumOwnedMint(tx.meta.postTokenBalances, wallet.address, token.mint);
+    const deltaRaw = after - before;
+    if (notificationsEnabled && deltaRaw !== 0n && !(await isDuplicate(item.signature))) {
+      alerts.push({ signature: item.signature, deltaRaw });
+    }
+  }
+
+  return {
+    alerts,
+    unseenCount: unseen.length,
+    nextCursor: signatures.length ? signatures[0].signature : cursor
+  };
+}
+
+async function scanSolTokenTransactions(env) {
+  const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+  for (const wallet of wallets) {
+    for (const [symbol, token] of Object.entries(SOL_TOKENS)) {
+      try {
+        const tokenAccounts = await getSolTokenAccounts(wallet.address, token, env);
+        const addresses = [wallet.address, ...tokenAccounts];
+        for (const address of addresses) {
+          const cursorKey = "soltok-sig:" + wallet.id + ":" + symbol + ":" + address;
+          const cursor = await env.CRYPTO_TRACKER_KV.get(cursorKey);
+          const signatures = await getSolSignatures(address, env, 50);
+          // A missing cursor or NONE means this address had no history when
+          // monitoring was enabled. If it now has signatures (for example, a
+          // newly created associated token account), inspect them so the first
+          // incoming transfer is not silently skipped.
+          if (cursor === null && signatures.length === 0) {
+            await env.CRYPTO_TRACKER_KV.put(cursorKey, "NONE");
+          }
+          const notificationsEnabled = (await env.CRYPTO_TRACKER_KV.get("notifications:" + env.TELEGRAM_USER_ID)) !== "off";
+          const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+          const analysis = await analyzeSolanaTokenBatch({
+            wallet,
+            token,
+            signatures,
+            cursor,
+            notificationsEnabled,
+            getTransaction: signature => rpcCall(rpc, "getTransaction", [signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
+            isDuplicate: async signature => !!(await env.CRYPTO_TRACKER_KV.get("soltok-tx:" + wallet.id + ":" + signature))
+          });
+          for (const alert of analysis.alerts) {
+            const delta = Number(alert.deltaRaw) / (10 ** token.decimals);
+            const alertDirection = delta > 0 ? "incoming" : "outgoing";
+            if (!(await smartAlertAllows(env, env.TELEGRAM_USER_ID, wallet, symbol, alertDirection, Math.abs(delta)))) {
+              await env.CRYPTO_TRACKER_KV.put("soltok-tx:" + wallet.id + ":" + alert.signature, "1");
+              continue;
+            }
+            await sendTelegram(env, env.TELEGRAM_USER_ID,
+              (delta > 0 ? "↗  INCOMING " : "↘  OUTGOING ") + symbol +
+              "\n\nWallet\n" + wallet.label +
+              "\n\nAmount\n" + (delta > 0 ? "+" : "") + formatAmount(delta) + " " + symbol +
+              "\n\nNetwork\nSolana" +
+              "\n\nView transaction\nhttps://solscan.io/tx/" + alert.signature);
+            await env.CRYPTO_TRACKER_KV.put("soltok-tx:" + wallet.id + ":" + alert.signature, "1");
+            const alertId = crypto.randomUUID();
+            await env.CRYPTO_TRACKER_KV.put("activity-alert:" + alertId, JSON.stringify({
+              id: alertId, walletId: wallet.id, wallet: wallet.label,
+              timestamp: Math.floor(Date.now() / 1000), amount: Math.abs(delta),
+              symbol, direction: delta > 0 ? "incoming" : "outgoing",
+              signature: alert.signature, url: "https://solscan.io/tx/" + alert.signature,
+              source: "token-transaction"
+            }));
+          }
+          if (signatures.length && signatures[0].signature !== cursor) {
+            await env.CRYPTO_TRACKER_KV.put(cursorKey, signatures[0].signature);
+          }
+        }
+        const balances = await getSolTokenBalances(wallet.address, env);
+        await saveSolTokenBaselines(wallet, balances, env);
+      } catch (error) {
+        console.error("Solana " + symbol + " transaction scan failed", wallet.id, error?.message || error);
+      }
+    }
+  }
+}
+
+function sumOwnedMint(entries, owner, mint) {
+  let total = 0n;
+  for (const entry of entries || []) {
+    if (entry.mint === mint && entry.owner === owner) {
+      total += BigInt(entry.uiTokenAmount?.amount || "0");
+    }
+  }
+  return total;
+}
+
+async function getMarketPrices(env) {
+  const cacheKey = "market-prices:sol-usdt-usdc";
+  const now = Date.now();
+  const cachedRaw = await env.CRYPTO_TRACKER_KV.get(cacheKey);
+  let cached = null;
+  try { cached = cachedRaw ? JSON.parse(cachedRaw) : null; } catch {}
+  if (cached && now - cached.updatedAt < 60000) {
+    return { prices: cached.prices, source: cached.source + " (cached)", updatedAt: cached.updatedAt };
+  }
+
+  const requestJson = async (url) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const response = await fetch(url, { signal: controller.signal, headers: { "accept": "application/json" } });
+      if (!response.ok) throw new Error("Price provider HTTP " + response.status);
+      return await response.json();
+    } finally { clearTimeout(timer); }
+  };
+
+  try {
+    const data = await requestJson("https://api.coingecko.com/api/v3/simple/price?ids=solana,tether,usd-coin&vs_currencies=usd");
+    const prices = { sol: Number(data.solana?.usd), usdt: Number(data.tether?.usd), usdc: Number(data["usd-coin"]?.usd) };
+    if (Object.values(prices).every(value => Number.isFinite(value) && value > 0)) {
+      const result = { prices, source: "CoinGecko", updatedAt: now };
+      await env.CRYPTO_TRACKER_KV.put(cacheKey, JSON.stringify(result), { expirationTtl: 86400 });
+      return result;
+    }
+  } catch (error) { console.warn("CoinGecko price lookup failed", error?.message || error); }
+
+  try {
+    const data = await requestJson("https://api.binance.com/api/v3/ticker/price?symbol=SOLUSDT");
+    const sol = Number(data.price);
+    if (Number.isFinite(sol) && sol > 0) {
+      const result = { prices: { sol, usdt: 1, usdc: 1 }, source: "Binance SOL/USDT + USD stablecoin peg", updatedAt: now };
+      await env.CRYPTO_TRACKER_KV.put(cacheKey, JSON.stringify(result), { expirationTtl: 86400 });
+      return result;
+    }
+  } catch (error) { console.warn("Binance price lookup failed", error?.message || error); }
+
+  try {
+    const solData = await requestJson("https://api.exchange.coinbase.com/products/SOL-USD/ticker");
+    const prices = { sol: Number(solData.price), usdt: 1, usdc: 1 };
+    if (Object.values(prices).every(value => Number.isFinite(value) && value > 0)) {
+      const result = { prices, source: "Coinbase Exchange", updatedAt: now };
+      await env.CRYPTO_TRACKER_KV.put(cacheKey, JSON.stringify(result), { expirationTtl: 86400 });
+      return result;
+    }
+    throw new Error("Coinbase returned invalid ticker prices");
+  } catch (error) { console.warn("Coinbase price lookup failed", error?.message || error); }
+
+  if (cached?.prices && Number.isFinite(cached.prices.sol)) {
+    return { prices: cached.prices, source: cached.source + " (stale cache)", updatedAt: cached.updatedAt };
+  }
+  return { prices: null, source: "unavailable", updatedAt: null };
+}
+
+async function lookupSolscanWallet(address, env) {
+  if (!env.SOLSCAN_API_KEY) return null;
+  const headers = { accept: "application/json", token: env.SOLSCAN_API_KEY };
+  const base = "https://pro-api.solscan.io/v2.0";
+  const metadataResponse = await fetch(base + "/account/metadata?address=" + encodeURIComponent(address), { headers });
+  if (metadataResponse.ok) {
+    const result = await metadataResponse.json();
+    if (!result?.success) {
+      const detail = result?.errors?.message || result?.message || "API returned success=false";
+      throw new Error("Solscan metadata: " + detail);
+    }
+    return result.data || null;
+  }
+  if (metadataResponse.status !== 401 && metadataResponse.status !== 403) {
+    if (metadataResponse.status === 404) return null;
+    let detail = "";
+    try { const body = await metadataResponse.json(); detail = body?.errors?.message || body?.message || ""; } catch {}
+    throw new Error("Solscan metadata HTTP " + metadataResponse.status + (detail ? ": " + detail : ""));
+  }
+
+  // Metadata is restricted on some API plans. Try the less descriptive account detail endpoint.
+  const detailResponse = await fetch(base + "/account/detail?address=" + encodeURIComponent(address), { headers });
+  if (!detailResponse.ok) {
+    let detail = "";
+    try { const body = await detailResponse.json(); detail = body?.errors?.message || body?.message || ""; } catch {}
+    throw new Error("Solscan metadata access restricted (HTTP " + metadataResponse.status + "); account detail fallback HTTP " + detailResponse.status + (detail ? ": " + detail : ""));
+  }
+  const detailResult = await detailResponse.json();
+  if (!detailResult?.success) {
+    const detail = detailResult?.errors?.message || detailResult?.message || "API returned success=false";
+    throw new Error("Solscan account detail: " + detail);
+  }
+  const account = detailResult.data || {};
+  return {
+    account_address: account.account || address,
+    account_type: account.type || "unknown",
+    owner_program: account.owner_program || "",
+    executable: !!account.executable,
+    is_oncurve: account.is_oncurve,
+    account_tags: [],
+    _source: "account_detail"
+  };
+}
+
+async function lookupOpenSolanaLabel(address, env) {
+  const key = "open-solana-labels:v1";
+  let csv = await env.CRYPTO_TRACKER_KV.get(key);
+  if (!csv) {
+    const response = await fetch("https://raw.githubusercontent.com/prettydeath/wallet-attribution/main/data/solana.csv");
+    if (!response.ok) throw new Error("Public label source HTTP " + response.status);
+    csv = await response.text();
+    if (!csv.startsWith("address,network,entity,label,")) throw new Error("Public label source format changed");
+    await env.CRYPTO_TRACKER_KV.put(key, csv, { expirationTtl: 21600 });
+  }
+  const lines = csv.split(/\r?\n/);
+  const headers = lines.shift().split(",");
+  const ix = Object.fromEntries(headers.map((v, i) => [v, i]));
+  for (const line of lines) {
+    const f = line.split(",");
+    if (f[ix.address] !== address || f[ix.network] !== "solana" || f[ix.confidence] !== "high") continue;
+    if (!["official", "onchain-event"].includes(f[ix.method])) continue;
+    if (!["exchange", "sanctioned", "frozen"].includes(f[ix.category])) continue;
+    return { label: f[ix.label] || f[ix.entity] || f[ix.category], category: f[ix.category], tags: (f[ix.tags] || "").split(";").filter(Boolean), source: f[ix.source] || "", sourceUrl: f[ix.source_url] || "" };
+  }
+  return null;
+}
+
+function applyOpenSolanaLabel(wallet, label) {
+  wallet.externalLabel = label.label;
+  wallet.externalTags = label.tags;
+  wallet.externalType = label.category;
+  wallet.externalSource = label.source;
+  wallet.externalSourceUrl = label.sourceUrl;
+  wallet.identification = "open_labels";
+  if (label.category === "exchange") wallet.category = "exchange";
+  if (!wallet.userLabel) wallet.label = label.label.slice(0, 40);
+}
+function normalizeSolscanTags(value) {
+  if (Array.isArray(value)) return value.map(tag => String(tag)).filter(Boolean);
+  if (typeof value === "string") return value.split(/[,;|]/).map(tag => tag.trim()).filter(Boolean);
+  return [];
+}
+
+function inferWalletCategory(metadata) {
+  const tags = normalizeSolscanTags(metadata?.account_tags).map(tag => tag.toLowerCase());
+  const text = tags.join(" ") + " " + String(metadata?.account_type || "").toLowerCase();
+  if (/exchange|cex|centralized|custod/.test(text)) return "exchange";
+  if (/gambling|casino|betting/.test(text)) return "casino";
+  if (/defi|dex|protocol|pool|lending|staking/.test(text)) return "defi";
+  if (/payment|processor/.test(text)) return "payment";
+  return "unknown";
+}
+
+async function getNativeBalance(wallet, env) {
+  const { chain, address } = wallet;
+
+  if (chain === "eth" || chain === "bsc") {
+    if (chain === "eth") {
+      const hex = await ethRpcCall(env, "eth_getBalance", [address, "latest"]);
+      return (Number(BigInt(hex)) / 1e18).toString();
+    }
+    const rpc = env.BSC_RPC_URL || "https://bsc-rpc.publicnode.com";
+    const hex = await rpcCall(rpc, "eth_getBalance", [address, "latest"]);
+    return (Number(BigInt(hex)) / 1e18).toString();
+  }
+
+  if (chain === "tron") {
+    const base = env.TRON_API_URL || "https://api.trongrid.io";
+    const response = await fetch(base + "/v1/accounts/" + address);
+    if (!response.ok) throw new Error("TRON API HTTP " + response.status);
+    const data = await response.json();
+    return (Number(data.data?.[0]?.balance ?? 0) / 1e6).toString();
+  }
+
+  if (chain === "btc") {
+    const response = await fetch("https://mempool.space/api/address/" + address);
+    if (!response.ok) throw new Error("Bitcoin API HTTP " + response.status);
+    const data = await response.json();
+    const sats =
+      data.chain_stats.funded_txo_sum - data.chain_stats.spent_txo_sum +
+      data.mempool_stats.funded_txo_sum - data.mempool_stats.spent_txo_sum;
+    return (sats / 1e8).toString();
+  }
+
+  if (chain === "sol") {
+    const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+    const result = await rpcCall(rpc, "getBalance", [address, { commitment: "confirmed" }]);
+    return (Number(result.value) / 1e9).toString();
+  }
+
+  return null;
+}
+
+async function rpcCall(url, method, params) {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  if (!response.ok) throw new Error("RPC HTTP " + response.status);
+  const data = await response.json();
+  if (data.error) throw new Error(data.error.message || "RPC error");
+  return data.result;
+}
+
+async function setTelegramMiniAppMenu(env, chatId) {
+  await fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/setChatMenuButton", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      chat_id: chatId,
+      menu_button: {
+        type: "web_app",
+        text: "Open App",
+        web_app: { url: "https://crypto-wallet-tracker.haavard2k12.workers.dev/app" }
+      }
+    })
+  });
+}
+
+async function validateTelegramInitData(initData, env) {
+  if (!initData || !env.TELEGRAM_BOT_TOKEN) return null;
+  const params = new URLSearchParams(initData);
+  const receivedHash = params.get("hash");
+  if (!receivedHash) return null;
+  params.delete("hash");
+  const authDate = Number(params.get("auth_date"));
+  if (!authDate || Math.abs(Date.now() / 1000 - authDate) > 86400) return null;
+  const checkString = [...params.entries()].sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, value]) => key + "=" + value).join("\n");
+  const encoder = new TextEncoder();
+  const secretKey = await crypto.subtle.importKey("raw", encoder.encode("WebAppData"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const secret = await crypto.subtle.sign("HMAC", secretKey, encoder.encode(env.TELEGRAM_BOT_TOKEN));
+  const signingKey = await crypto.subtle.importKey("raw", secret, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const signature = await crypto.subtle.sign("HMAC", signingKey, encoder.encode(checkString));
+  const calculatedHash = [...new Uint8Array(signature)].map(b => b.toString(16).padStart(2, "0")).join("");
+  if (calculatedHash.length !== receivedHash.length) return null;
+  let diff = 0;
+  for (let i = 0; i < calculatedHash.length; i++) diff |= calculatedHash.charCodeAt(i) ^ receivedHash.charCodeAt(i);
+  if (diff !== 0) return null;
+  let user;
+  try { user = JSON.parse(params.get("user") || "null"); } catch { return null; }
+  if (!user?.id || String(user.id) !== String(env.TELEGRAM_USER_ID)) return null;
+  return user;
+}
+
+function premiumWelcome() {
+  return "◈  LOANSCAMTRACKER\nSMART WALLET MONITORING\n\nYour Solana assets. One clear overview.\n\n●  SYSTEM ONLINE\nAssets monitored: SOL · USDT · USDC";
+}
+
+function mainMenuKeyboard() {
+  return {
+    keyboard: [[{ text: "◈  OPEN LOANSCAMTRACKER", web_app: { url: "https://crypto-wallet-tracker.haavard2k12.workers.dev/app" } }]],
+    resize_keyboard: true,
+    is_persistent: true
+  };
+}
+
+function submenuKeyboard() {
+  return { inline_keyboard: [
+    [{ text: "⌂  Main Menu", callback_data: "home" }]
+  ] };
+}
+
+async function answerTelegramCallback(env, callbackId) {
+  await fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/answerCallbackQuery", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ callback_query_id: callbackId })
+  });
+}
+
+async function editTelegramMessage(env, chatId, messageId, text, replyMarkup) {
+  await fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/editMessageText", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, message_id: messageId, text, reply_markup: replyMarkup })
+  });
+}
+
+async function smartAlertAllows(env, userId, wallet, symbol, direction, amount) {
+  const raw = await env.CRYPTO_TRACKER_KV.get("smart-alert-rule:" + userId);
+  if (!raw) return true;
+  let rule; try { rule = JSON.parse(raw); } catch { return true; }
+  if (!rule.enabled) return true;
+  if (rule.asset !== "all" && rule.asset !== symbol) return false;
+  if (rule.direction !== "all" && rule.direction !== direction) return false;
+  if (rule.walletId !== "all" && rule.walletId !== wallet.id) return false;
+  const minimum = Number(rule.minUsd || 0);
+  if (minimum <= 0) return true;
+  if (symbol === "USDT" || symbol === "USDC") return Number(amount) >= minimum;
+  const market = await getMarketPrices(env);
+  return Number(amount) * Number(market.prices?.sol || 0) >= minimum;
+}
+
+async function sendTelegram(env, chatId, text, replyMarkup) {
+  if (!env.TELEGRAM_BOT_TOKEN) throw new Error("Missing TELEGRAM_BOT_TOKEN secret");
+  const payload = { chat_id: chatId, text };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+  const response = await fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/sendMessage", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  if (!response.ok) console.error("Telegram send failed:", await response.text());
+}
+
+function formatAmount(value) {
+  return Number(value).toLocaleString("en-US", { maximumFractionDigits: 8 });
+}
++Number(x.totalUsd).toFixed(2)+'" style="flex:1;min-width:3px;height:'+Math.max(3,(Number(x.totalUsd)/max)*135)+'px;background:#60a5fa;border-radius:4px 4px 0 0"></div>').join("")+'</div><div class="muted" style="display:flex;justify-content:space-between;margin-top:7px"><span>'+esc(recent[0].date)+'</span><span>'+esc(recent[recent.length-1].date)+'</span></div>';
+  list.innerHTML=items.slice().reverse().map(x=>'<div class="tx"><div class="txmain"><div class="txname">'+esc(x.date)+'</div><div class="txmeta">'+Number(x.walletCount||0)+' wallets · '+fmt(x.sol)+' SOL · '+fmt(x.usdt)+' USDT · '+fmt(x.usdc)+' USDC</div></div><div class="txamount">document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===button));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===button.dataset.page));if(button.dataset.page==="activity")loadActivity();if(button.dataset.page==="wallets")loadDashboard();}));
+document.addEventListener("click",event=>{const copy=event.target.closest("[data-copy]");if(copy){const address=copy.dataset.copy;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(address).then(()=>{copy.textContent="Copied";setTimeout(()=>copy.textContent="Copy address",1400);}).catch(()=>window.prompt("Copy wallet address",address));}else{window.prompt("Copy wallet address",address);}return;}const remove=event.target.closest("[data-remove]");if(remove){removeWallet(remove.dataset.remove);return;}const wallet=event.target.closest("[data-wallet]");if(wallet){openWalletDetails(wallet.dataset.wallet);return;}const profileButton=event.target.closest("[data-profile-address]");if(profileButton){openCounterpartyProfile(profileButton.dataset.profileAddress);return;}const closeProfile=event.target.closest("[data-close-profile]");if(closeProfile){const p=document.getElementById("counterpartyProfile");if(p)p.style.display="none";return;}const identifyButton=event.target.closest("[data-identify-address]");if(identifyButton){const address=identifyButton.dataset.identifyAddress;identifyButton.disabled=true;identifyButton.textContent="Checking…";api("/api/counterparty-labels",{action:"identify",address}).then(result=>{if(result.label){window.counterpartyLabels[address]=result.label;window.alert("Identified: "+result.label.label+" ("+result.label.category+")");}else{window.alert("No verified public label found for this address.");}renderActivity();}).catch(e=>window.alert(e.message)).finally(()=>{identifyButton.disabled=false;identifyButton.textContent="Identify";});return;}const labelButton=event.target.closest("[data-label-address]");if(labelButton){const address=labelButton.dataset.labelAddress;const current=window.counterpartyLabels[address]||{};const label=window.prompt("Name this counterparty",current.label||"");if(label&&label.trim()){const category=window.prompt("Category: exchange, casino, defi, payment, personal or other",current.category||"other")||"other";api("/api/counterparty-labels",{action:"save",address,label:label.trim(),category}).then(()=>loadCounterpartyLabels().then(renderActivity)).catch(e=>window.alert(e.message));}return;}const refresh=event.target.closest("[data-refresh]");if(refresh){if(refresh.dataset.refresh==="activity")loadActivity();else if(refresh.dataset.refresh==="recent")loadRecentAlerts(true);else loadDashboard();}});
+document.getElementById("backToWallets").addEventListener("click",()=>{document.querySelectorAll(".page").forEach(p=>p.classList.toggle("active",p.id==="wallets"));document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("active",b.dataset.page==="wallets"));});
+document.getElementById("refreshWalletActivity").addEventListener("click",()=>{const active=document.getElementById("walletDetailCard").querySelector("[data-wallet]");if(active)openWalletDetails(active.dataset.wallet);});
+document.getElementById("walletSearch").addEventListener("input",renderManagedWallets);
+document.getElementById("walletSort").addEventListener("change",renderManagedWallets);
+document.getElementById("toggleAddWallet").addEventListener("click",()=>{const body=document.getElementById("walletAddForm"),collapsed=body.classList.toggle("collapsed");document.getElementById("toggleAddWallet").setAttribute("aria-expanded",String(!collapsed));document.getElementById("addChevron").textContent=collapsed?"+":"−";});
+document.getElementById("addWalletButton").addEventListener("click",addWallet);
+document.getElementById("notifyToggle").addEventListener("change",saveNotifications);
+async function loadSmartAlertRule(){
+ try {
+  const data=await api("/api/manage",{action:"get-smart-alert"}),r=data.rule||{};
+  document.getElementById("smartAlertEnabled").checked=!!r.enabled;
+  document.getElementById("smartAlertAsset").value=r.asset||"all";
+  document.getElementById("smartAlertDirection").value=r.direction||"all";
+  document.getElementById("smartAlertWallet").value=r.walletId||"all";
+  document.getElementById("smartAlertMinimum").value=Number(r.minUsd||0);
+  document.getElementById("smartAlertStatus").textContent=r.enabled?"Smart filter is active.":"Smart filter is off.";
+ } catch(e) { document.getElementById("smartAlertStatus").textContent=e.message; }
+}
+async function saveSmartAlertRule(){
+ const button=document.getElementById("saveSmartAlert"),status=document.getElementById("smartAlertStatus");
+ button.disabled=true;status.textContent="Saving…";
+ const rule={enabled:document.getElementById("smartAlertEnabled").checked,asset:document.getElementById("smartAlertAsset").value,direction:document.getElementById("smartAlertDirection").value,walletId:document.getElementById("smartAlertWallet").value,minUsd:document.getElementById("smartAlertMinimum").value};
+ try { const result=await api("/api/manage",{action:"save-smart-alert",rule});status.textContent=result.rule.enabled?"Smart alert rules saved and active.":"Rules saved. Smart filter is off."; }
+ catch(e) { status.textContent="Could not save: "+e.message; }
+ finally { button.disabled=false; }
+}
+document.getElementById("saveSmartAlert").addEventListener("click",saveSmartAlertRule);
+
+window.addEventListener("error",event=>{const el=document.getElementById("dashboardWallets");if(el)el.innerHTML='<div class="error">App error: '+esc(event.message)+'</div>';});
+loadDashboard().then(loadSmartAlertRule);loadNotificationSetting();setInterval(loadDashboard,60000);
+</script></body></html>`; 
+
+async function handleTelegramUpdate(update, env) {
+  const callback = update.callback_query;
+  if (callback) {
+    if (!env.TELEGRAM_USER_ID || String(callback.from?.id) !== String(env.TELEGRAM_USER_ID)) return;
+    await answerTelegramCallback(env, callback.id);
+    const chatId = callback.message?.chat?.id;
+    const messageId = callback.message?.message_id;
+    if (!chatId || !messageId) return;
+    let body = premiumWelcome();
+    if (callback.data === "home") {
+      body = premiumWelcome();
+    } else if (callback.data === "wallets") {
+      const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+      body = "◉  MY WALLETS\n\n" + (wallets.length ? wallets.map(w => "▰  " + w.label + "\n" + w.address + "\nWallet ID: " + w.id).join("\n\n") : "No Solana wallets added yet.\n\nUse /addwallet to add your first wallet.");
+    } else if (callback.data === "alerts") {
+      const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+      body = "◈  ALERTS & MONITORING\n\n" + (wallets.length ? wallets.map(w => "●  " + w.label + "\nSOL  ·  USDT  ·  USDC\nMonitoring enabled").join("\n\n") : "No wallets are being monitored.");
+    } else if (callback.data === "test") {
+      body = "✓  TEST NOTIFICATION\n\nTelegram notifications are working correctly.\n\nYour alert channel is ready.";
+    } else if (callback.data === "dashboard") {
+      const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+      const lines = [];
+      for (const wallet of wallets) {
+        const native = await getNativeBalance(wallet, env);
+        const tokens = await getSolTokenBalances(wallet.address, env);
+        lines.push("▰  " + wallet.label + "\n\n◎  SOL       " + formatAmount(Number(native)) + "\n₮  USDT    " + formatAmount(tokens.USDT.amount) + "\n◉  USDC    " + formatAmount(tokens.USDC.amount));
+      }
+      body = "▦  PORTFOLIO DASHBOARD\n\n" + (lines.length ? lines.join("\n\n────────────\n\n") : "No wallets added yet.\n\nUse /addwallet to get started.");
+    }
+    await editTelegramMessage(env, chatId, messageId, body, submenuKeyboard());
+    return;
+  }
+  const msg = update.message;
+  if (!msg?.text || !msg.chat?.id) return;
+
+  // Only the configured Telegram user can control this bot.
+  if (!env.TELEGRAM_USER_ID || String(msg.from?.id) !== String(env.TELEGRAM_USER_ID)) return;
+
+  const chatId = msg.chat.id;
+  const parts = msg.text.trim().split(/\s+/);
+  const command = parts[0].toLowerCase();
+
+  if (command === "/start" || command === "/help" || command === "/menu") {
+    await setTelegramMiniAppMenu(env, chatId);
+    return sendTelegram(env, chatId, premiumWelcome(), mainMenuKeyboard());
+  }
+
+  if (command === "/test") {
+    return sendTelegram(env, chatId,
+      "✅ Testvarsel fra Crypto Wallet Tracker\nTelegram-varsler fungerer som de skal.");
+  }
+
+  if (command === "/simulatetx") {
+    const walletLabel = "DEMO WALLET (SIMULERT)";
+    await sendTelegram(env, chatId,
+      "🧪 SIMULERT TRANSAKSJON — INCOMING USDT\n\nWallet\n" + walletLabel +
+      "\n\nAmount\n+25.00 USDT\n\nNetwork\nSolana\n\nDette er kun en test. Ingen ekte transaksjon eller saldoendring.");
+    return sendTelegram(env, chatId,
+      "🧪 SIMULERT TRANSAKSJON — OUTGOING USDC\n\nWallet\n" + walletLabel +
+      "\n\nAmount\n-10.00 USDC\n\nNetwork\nSolana\n\nDette er kun en test. Ingen ekte transaksjon eller saldoendring.");
+  }
+
+  if (command === "/testsmartalert") {
+    try {
+      const rawRule = await env.CRYPTO_TRACKER_KV.get("smart-alert-rule:" + env.TELEGRAM_USER_ID);
+      let rule = null;
+      try { rule = rawRule ? JSON.parse(rawRule) : null; } catch {}
+      if (!rule) {
+        return sendTelegram(env, chatId,
+          "⚠️ SMART ALERT-TEST\n\nIngen lagrede Smart Alert-regler funnet. Åpne Mini App → Alerts, lagre reglene og prøv igjen.");
+      }
+      const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+      const selectedWallet = rule.walletId && rule.walletId !== "all"
+        ? wallets.find(w => w.id === rule.walletId)
+        : (wallets[0] || { id: "DEMO", label: "DEMO WALLET (SIMULERT)" });
+      if (!selectedWallet) {
+        return sendTelegram(env, chatId,
+          "⚠️ SMART ALERT-TEST\n\nDen valgte lommeboken finnes ikke lenger. Velg en gyldig lommebok i Alerts og lagre på nytt.");
+      }
+      const otherWallet = { id: "__smart_test_other__", label: "OTHER TEST WALLET" };
+      const cases = [
+        { name: "USDT incoming 25 USD", wallet: selectedWallet, symbol: "USDT", direction: "incoming", amount: 25 },
+        { name: "USDT outgoing 25 USD", wallet: selectedWallet, symbol: "USDT", direction: "outgoing", amount: 25 },
+        { name: "USDC incoming 25 USD", wallet: selectedWallet, symbol: "USDC", direction: "incoming", amount: 25 },
+        { name: "USDT incoming 5 USD", wallet: selectedWallet, symbol: "USDT", direction: "incoming", amount: 5 },
+        { name: "USDT incoming 25 USD (other wallet)", wallet: otherWallet, symbol: "USDT", direction: "incoming", amount: 25 }
+      ];
+      const results = [];
+      for (const test of cases) {
+        const allowed = await smartAlertAllows(env, env.TELEGRAM_USER_ID, test.wallet, test.symbol, test.direction, test.amount);
+        results.push((allowed ? "✅ ALLOWED  " : "⛔ BLOCKED  ") + test.name);
+      }
+      return sendTelegram(env, chatId,
+        "🧪 SMART ALERT FILTER TEST\n\nSaved rule\n" +
+        (rule.enabled ? "ON" : "OFF") + " · " + (rule.asset || "all") + " · " +
+        (rule.direction || "all") + " · min $" + Number(rule.minUsd || 0).toFixed(2) +
+        "\nWallet: " + (rule.walletId === "all" ? "All wallets" : selectedWallet.label) +
+        "\n\nSIMULATED CASES\n" + results.join("\n") +
+        "\n\nRead-only test: no real transactions, Telegram alerts to other users, wallet changes or balance changes.");
+    } catch (error) {
+      console.error("Smart alert test failed", error?.message || error);
+      return sendTelegram(env, chatId,
+        "❌ SMART ALERT-TEST FEILET\n\n" + (error?.message || "Ukjent feil") +
+        "\n\nIngen lommebok eller saldo er endret.");
+    }
+  }
+
+  if (command === "/testpublic") {
+    // Read-only test of the live token scanner against the first registered Solana watchlist wallet.
+    // Uses real RPC signatures/transactions and the exact analyzer used by cron; no KV writes.
+    try {
+      const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+      if (!wallets.length) {
+        return sendTelegram(env, chatId, "Ingen Solana-lommebøker finnes i watchlisten. Legg til en offentlig adresse først.");
+      }
+      const wallet = wallets[0];
+      const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+      const results = [];
+
+      for (const [symbol, token] of Object.entries(SOL_TOKENS)) {
+        const tokenAccounts = await getSolTokenAccounts(wallet.address, token, env);
+        const addresses = [...new Set([wallet.address, ...tokenAccounts])];
+        let signatureCount = 0;
+        let transactionCount = 0;
+        const detected = [];
+
+        for (const address of addresses) {
+          const signatures = await getSolSignatures(address, env, 5);
+          signatureCount += signatures.length;
+          if (!signatures.length) continue;
+
+          const analysis = await analyzeSolanaTokenBatch({
+            wallet,
+            token,
+            signatures,
+            cursor: "NONE",
+            notificationsEnabled: true,
+            getTransaction: async signature => {
+              const tx = await rpcCall(rpc, "getTransaction", [signature, {
+                encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0
+              }]);
+              if (tx?.meta) transactionCount++;
+              return tx;
+            },
+            isDuplicate: async () => false
+          });
+          detected.push(...analysis.alerts);
+        }
+
+        results.push({
+          symbol,
+          addresses: addresses.length,
+          signatures: signatureCount,
+          transactions: transactionCount,
+          changes: detected.length,
+          latestChange: detected.length ? detected[detected.length - 1] : null
+        });
+      }
+
+      const lines = results.map(result => {
+        const latest = result.latestChange;
+        const changeText = latest
+          ? (latest.deltaRaw > 0n ? "INCOMING +" : "OUTGOING ") +
+            formatAmount(Math.abs(Number(latest.deltaRaw)) / (10 ** SOL_TOKENS[result.symbol].decimals)) + " " + result.symbol
+          : "Ingen tokenendring funnet i de siste signaturene";
+        return result.symbol + "\nAdresser undersøkt: " + result.addresses +
+          "\nSignaturer hentet: " + result.signatures +
+          "\nTransaksjoner lest: " + result.transactions +
+          "\nTokenendringer funnet: " + result.changes +
+          "\nSiste endring: " + changeText;
+      });
+
+      return sendTelegram(env, chatId,
+        "🔬 OFFENTLIG LOMMEBOK — LIVE SKANNETEST\n\nWallet\n" + wallet.label +
+        "\nAdresse\n" + wallet.address +
+        "\n\n" + lines.join("\n\n────────────\n\n") +
+        "\n\nBrukte ekte RPC-data og samme analysefunksjon som cron. Kun lesetilgang; ingen KV- eller saldoendringer.");
+    } catch (error) {
+      console.error("Public wallet scan test failed", error?.message || error);
+      return sendTelegram(env, chatId,
+        "❌ OFFENTLIG LOMMEBOK-TEST FEILET\n\n" + (error?.message || "Ukjent RPC-feil") +
+        "\n\nIngen lommebok eller saldo er endret.");
+    }
+  }
+
+  if (command === "/testrpc") {
+    // Read-only live RPC check against the public USDC mint; no wallet is modified.
+    try {
+      const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+      const mint = SOL_TOKENS.USDC.mint;
+      const slot = await rpcCall(rpc, "getSlot", [{ commitment: "confirmed" }]);
+      const supply = await rpcCall(rpc, "getTokenSupply", [mint, { commitment: "confirmed" }]);
+      const signatures = await rpcCall(rpc, "getSignaturesForAddress", [mint, { limit: 1, commitment: "confirmed" }]);
+      let transactionStatus = "INGEN NYLIG SIGNATUR";
+      if (signatures.length) {
+        const tx = await rpcCall(rpc, "getTransaction", [signatures[0].signature, {
+          encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0
+        }]);
+        transactionStatus = tx && tx.meta ? "TRANSAKSJONSDATA MOTTATT" : "SIGNATUR FUNNET, MEN TRANSAKSJONSDATA MANGLER";
+      }
+
+      return sendTelegram(env, chatId,
+        "🔎 LIVE SOLANA RPC-TEST\n\n" +
+        "RPC-tilkobling: OK\n" +
+        "Siste bekreftede slot: " + slot + "\n" +
+        "USDC token supply: " + formatAmount(Number(supply.value.amount) / (10 ** supply.value.decimals)) + " USDC\n" +
+        "Signaturer funnet: " + signatures.length + "\n" +
+        "Transaksjonsoppslag: " + transactionStatus +
+        "\n\nKun lesetilgang mot offentlig USDC mint. Ingen lommebok eller saldo er endret.");
+    } catch (error) {
+      console.error("Live RPC test failed", error?.message || error);
+      return sendTelegram(env, chatId,
+        "❌ LIVE SOLANA RPC-TEST FEILET\n\n" + (error?.message || "Ukjent RPC-feil") +
+        "\n\nIngen lommebok eller saldo er endret.");
+    }
+  }
+
+  if (command === "/testscan") {
+    // Uses the same signature selection and token-delta analyzer as the live scanner.
+    // All state is isolated under testscan: keys; mocked RPC data only.
+    const testPrefix = "testscan:" + env.TELEGRAM_USER_ID + ":";
+    const cursorKey = testPrefix + "cursor";
+    const simulatedSignature = "SIM_" + crypto.randomUUID();
+    const dedupeKey = testPrefix + "tx:" + simulatedSignature;
+    const testWallet = { id: "DEMO", address: "DemoOwner111111111111111111111111111111111", label: "DEMO WALLET (SIMULERT)" };
+    const testToken = { mint: "DemoMint111111111111111111111111111111111", decimals: 6 };
+    const simulatedSignatures = [{ signature: simulatedSignature, err: null }];
+    const simulatedTransaction = {
+      meta: {
+        preTokenBalances: [{ mint: testToken.mint, owner: testWallet.address, uiTokenAmount: { amount: "0" } }],
+        postTokenBalances: [{ mint: testToken.mint, owner: testWallet.address, uiTokenAmount: { amount: "1230000" } }]
+      }
+    };
+    const previousCursor = await env.CRYPTO_TRACKER_KV.get(cursorKey);
+    const analysis = await analyzeSolanaTokenBatch({
+      wallet: testWallet,
+      token: testToken,
+      signatures: simulatedSignatures,
+      cursor: previousCursor,
+      notificationsEnabled: true,
+      getTransaction: async () => simulatedTransaction,
+      isDuplicate: async () => !!(await env.CRYPTO_TRACKER_KV.get(dedupeKey))
+    });
+    const alert = analysis.alerts[0];
+    if (alert) {
+      await sendTelegram(env, chatId,
+        "🧪 TESTSCAN — TRANSAKSJON OPPDAGET\n\nWallet\n" + testWallet.label +
+        "\n\nAmount\n+" + formatAmount(Number(alert.deltaRaw) / (10 ** testToken.decimals)) +
+        " DEMO TOKEN\n\nDette er simulerte RPC-data. Ingen ekte transaksjon eller saldoendring.");
+      await env.CRYPTO_TRACKER_KV.put(dedupeKey, "1", { expirationTtl: 86400 });
+    }
+    if (analysis.nextCursor && analysis.nextCursor !== previousCursor) {
+      await env.CRYPTO_TRACKER_KV.put(cursorKey, analysis.nextCursor, { expirationTtl: 86400 });
+    }
+
+    // Replay the same signature through the production analyzer to check cursor + dedupe.
+    const replayCursor = await env.CRYPTO_TRACKER_KV.get(cursorKey);
+    const replay = await analyzeSolanaTokenBatch({
+      wallet: testWallet,
+      token: testToken,
+      signatures: simulatedSignatures,
+      cursor: replayCursor,
+      notificationsEnabled: true,
+      getTransaction: async () => simulatedTransaction,
+      isDuplicate: async () => !!(await env.CRYPTO_TRACKER_KV.get(dedupeKey))
+    });
+
+    return sendTelegram(env, chatId,
+      "🧪 TESTSCAN RESULTAT (LIVE ANALYSER)\n\n" +
+      "Transaksjon oppdaget: " + (analysis.alerts.length ? "JA" : "NEI") + "\n" +
+      "Testvarsel sendt: " + (alert ? "JA" : "NEI") + "\n" +
+      "Cursor oppdatert: " + (replayCursor === simulatedSignature ? "JA" : "NEI") + "\n" +
+      "Duplikat blokkert ved replay: " + (!replay.alerts.length ? "JA" : "NEI") +
+      "\n\nSamme analysefunksjon som live-skanneren. Kun isolerte testnøkler og simulerte RPC-data.");
+  }
+
+  if (command === "/addwallet") {
+    if (!parts[1]) return sendTelegram(env, chatId, "Usage: /addwallet <address> [sol|btc|tron|eth|bsc] [name]");
+    const address = parts[1];
+    let chain = (parts[2] || "").toLowerCase();
+    let labelParts = parts.slice(3);
+    if (!chain || !CHAINS[chain]) {
+      if (validAddress("sol", address)) chain = "sol";
+      else if (validAddress("btc", address)) chain = "btc";
+      else if (validAddress("tron", address)) chain = "tron";
+      else if (validAddress("eth", address)) chain = "eth";
+      else return sendTelegram(env, chatId, "I could not identify that address. Add the network: /addwallet <address> sol|btc|tron|eth|bsc");
+    }
+    if (!validAddress(chain, address)) return sendTelegram(env, chatId, "That address does not look valid for " + CHAINS[chain].name + ".");
+    const id = crypto.randomUUID().slice(0, 8);
+    const label = labelParts.join(" ") || address.slice(0, 8) + "…";
+    const record = { id, chain, address, label, createdAt: new Date().toISOString() };
+    await env.CRYPTO_TRACKER_KV.put("wallet:" + id, JSON.stringify(record));
+    let reply = "Wallet added: " + label + " (" + CHAINS[chain].name + ")\nID: " + id;
+    if (chain === "sol") {
+      try {
+        const balances = await getSolTokenBalances(address, env);
+        await saveSolTokenBaselines(record, balances, env);
+        await initializeSolTokenCursors(record, env);
+        reply += "\nSolana monitoring enabled. USDT: " + formatAmount(balances.USDT.amount) + ", USDC: " + formatAmount(balances.USDC.amount);
+      } catch (error) {
+        reply += "\nToken setup pending; native SOL monitoring is active. Use /watchtokens " + id + " later. Error: " + (error?.message || "RPC error");
+        console.error("Automatic Solana token setup failed", error?.message || error);
+      }
+    }
+    return sendTelegram(env, chatId, reply);
+  }
+
+  if (command === "/add") {
+    if (parts.length < 3 || !CHAINS[parts[1].toLowerCase()]) {
+      return sendTelegram(env, chatId, "Usage: /add <eth|bsc|tron|btc|sol> <address> [label]");
+    }
+
+    const chain = parts[1].toLowerCase();
+    const address = parts[2];
+    if (!validAddress(chain, address)) {
+      return sendTelegram(env, chatId, "Address format does not look valid for that network.");
+    }
+
+    const id = crypto.randomUUID().slice(0, 8);
+    const label = parts.slice(3).join(" ") || address.slice(0, 10);
+    const record = { id, chain, address, label, createdAt: new Date().toISOString() };
+    await env.CRYPTO_TRACKER_KV.put("wallet:" + id, JSON.stringify(record));
+    return sendTelegram(env, chatId,
+      `Added ${label} (${CHAINS[chain].name}). Its current balance will be saved on the next scan.`);
+  }
+
+  if (command === "/status") {
+    const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+    if (!wallets.length) return sendTelegram(env, chatId, "No Solana wallets registered. Add one with /addwallet <address> sol.");
+    const lines = [];
+    for (const wallet of wallets) {
+      let nativeStatus = "Native balance monitoring: active";
+      let tokenStatus = "Solana USDT + USDC monitoring: not enabled";
+      try {
+        const native = await getNativeBalance(wallet, env);
+        nativeStatus = native === null ? "Native balance: unavailable" : "Native balance: " + formatAmount(Number(native)) + " " + CHAINS[wallet.chain].symbol;
+      } catch (error) {
+        nativeStatus = "Native balance: error (" + (error?.message || "unknown") + ")";
+      }
+      try {
+        const balances = await getSolTokenBalances(wallet.address, env);
+        const usdtCursor = await env.CRYPTO_TRACKER_KV.get("soltok-sig:" + wallet.id + ":USDT:" + wallet.address);
+        const usdcCursor = await env.CRYPTO_TRACKER_KV.get("soltok-sig:" + wallet.id + ":USDC:" + wallet.address);
+        tokenStatus = "USDT: " + formatAmount(balances.USDT.amount) + " (" + (usdtCursor !== null ? "initialized" : "not initialized") + ")" +
+          "\nUSDC: " + formatAmount(balances.USDC.amount) + " (" + (usdcCursor !== null ? "initialized" : "not initialized") + ")";
+      } catch (error) {
+        tokenStatus = "Token lookup error (" + (error?.message || "unknown") + ")";
+      }
+      lines.push(wallet.label + " (" + wallet.chain + ")\nID: " + wallet.id + "\n" + nativeStatus + "\n" + tokenStatus);
+    }
+    return sendTelegram(env, chatId, "WalletTracker status\n\n" + lines.join("\n\n"));
+  }
+
+  if (command === "/balance") {
+    const wallets = await getWallets(env);
+    const selected = parts[1] ? wallets.filter(w => w.id === parts[1]) : wallets;
+    if (!selected.length) {
+      return sendTelegram(env, chatId, parts[1] ? "Wallet ID not found." : "No wallets added yet. Use /add first.");
+    }
+
+    const lines = [];
+    for (const wallet of selected) {
+      try {
+        const balance = await getNativeBalance(wallet, env);
+        if (balance === null) {
+          lines.push(wallet.label + ": balance unavailable");
+          continue;
+        }
+        await env.CRYPTO_TRACKER_KV.put("balance:" + wallet.id, balance);
+        lines.push(wallet.label + " (" + wallet.chain + ")\n" +
+          formatAmount(Number(balance)) + " " + CHAINS[wallet.chain].symbol +
+          "\nID: " + wallet.id);
+      } catch (error) {
+        console.error("Balance lookup failed for", wallet.id, error?.message || error);
+        lines.push(wallet.label + ": lookup failed (" + (error?.message || "unknown error") + ")");
+      }
+    }
+    return sendTelegram(env, chatId, lines.join("\n\n"));
+  }
+
+  if (command === "/watchtokens") {
+    if (!parts[1]) return sendTelegram(env, chatId, "Usage: /watchtokens <wallet-id>");
+    const wallet = (await getWallets(env)).find(w => w.id === parts[1] && w.chain === "sol");
+    if (!wallet) return sendTelegram(env, chatId, "Solana wallet ID not found. Use /wallets.");
+    try {
+      const balances = await getSolTokenBalances(wallet.address, env);
+      await saveSolTokenBaselines(wallet, balances, env);
+      await initializeSolTokenCursors(wallet, env);
+      return sendTelegram(env, chatId, "Solana token monitoring enabled for " + wallet.label +
+        "\nUSDT: " + formatAmount(balances.USDT.amount) +
+        "\nUSDC: " + formatAmount(balances.USDC.amount) +
+        "\nSOL monitoring is active too. Token alerts start from now.");
+    } catch (error) {
+      console.error("Solana token setup failed", error?.message || error);
+      return sendTelegram(env, chatId, "Could not initialize Solana USDT + USDC monitoring: " + (error?.message || "unknown RPC error"));
+    }
+  }
+
+  if (command === "/tokens" || command === "/usdt") {
+    const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+    const tracked = [];
+    for (const wallet of wallets) {
+      try {
+        const balances = await getSolTokenBalances(wallet.address, env);
+        tracked.push(wallet.label + "\nSOL: " + formatAmount(Number(await getNativeBalance(wallet, env))) +
+          "\nUSDT: " + formatAmount(balances.USDT.amount) +
+          "\nUSDC: " + formatAmount(balances.USDC.amount) +
+          "\nWallet ID: " + wallet.id);
+      } catch (error) { tracked.push(wallet.label + ": lookup failed (" + (error?.message || "unknown") + ")"); }
+    }
+    return sendTelegram(env, chatId, tracked.length ? tracked.join("\n\n") : "No Solana wallets registered.");
+  }
+
+  if (command === "/wallets" || command === "/list") {
+    const wallets = await getWallets(env);
+    if (!wallets.length) {
+      return sendTelegram(env, chatId, "No wallets added yet. Use /add <chain> <address> [label].");
+    }
+    return sendTelegram(env, chatId,
+      wallets.map(w => `${w.id} — ${w.label} (${w.chain})\n${w.address}`).join("\n\n"));
+  }
+
+  if (command === "/remove") {
+    if (!parts[1]) return sendTelegram(env, chatId, "Usage: /remove <id>");
+    const key = "wallet:" + parts[1];
+    if (!(await env.CRYPTO_TRACKER_KV.get(key))) {
+      return sendTelegram(env, chatId, "Wallet ID not found.");
+    }
+    await env.CRYPTO_TRACKER_KV.delete(key);
+    await env.CRYPTO_TRACKER_KV.delete("balance:" + parts[1]);
+    return sendTelegram(env, chatId, "Wallet removed.");
+  }
+
+  return sendTelegram(env, chatId, "Unknown command. Send /help.");
+}
+
+function validAddress(chain, address) {
+  if (chain === "eth" || chain === "bsc") return /^0x[a-fA-F0-9]{40}$/.test(address);
+  if (chain === "btc") return /^(bc1[ac-hj-np-z02-9]{11,71}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})$/.test(address);
+  if (chain === "tron") return /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(address);
+  if (chain === "sol") return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address);
+  return false;
+}
+
+async function getWallets(env) {
+  const listing = await env.CRYPTO_TRACKER_KV.list({ prefix: "wallet:" });
+  const wallets = [];
+  for (const key of listing.keys) {
+    const value = await env.CRYPTO_TRACKER_KV.get(key.name);
+    if (value) wallets.push(JSON.parse(value));
+  }
+  return wallets;
+}
+
+async function checkAllWallets(env) {
+  const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+  for (const wallet of wallets) {
+    try {
+      const balance = await getNativeBalance(wallet, env);
+      if (balance === null) continue;
+
+      const key = "balance:" + wallet.id;
+      const previous = await env.CRYPTO_TRACKER_KV.get(key);
+      if (previous !== String(balance)) {
+        await env.CRYPTO_TRACKER_KV.put(key, balance);
+      }
+
+      // First scan establishes a baseline; subsequent scans notify on change.
+      const notificationsEnabled = (await env.CRYPTO_TRACKER_KV.get("notifications:" + env.TELEGRAM_USER_ID)) !== "off";
+      if (notificationsEnabled && previous !== null && previous !== balance) {
+        const delta = Number(balance) - Number(previous);
+        const direction = delta > 0 ? "incoming" : "outgoing";
+        if (await smartAlertAllows(env, env.TELEGRAM_USER_ID, wallet, "SOL", direction, Math.abs(delta))) {
+        await sendTelegram(env, env.TELEGRAM_USER_ID,
+          `${delta > 0 ? "↗  INCOMING" : "↘  OUTGOING"} SOL\n\nWallet\n${wallet.label}\n\nAmount\n${delta > 0 ? "+" : ""}${formatAmount(delta)} SOL\n\nNew balance\n${formatAmount(Number(balance))} SOL\n\nNetwork\nSolana`);
+        const alertId = crypto.randomUUID();
+        await env.CRYPTO_TRACKER_KV.put("activity-alert:" + alertId, JSON.stringify({
+          id: alertId, walletId: wallet.id, wallet: wallet.label,
+          timestamp: Math.floor(Date.now() / 1000), amount: Math.abs(delta),
+          symbol: "SOL", direction: delta > 0 ? "incoming" : "outgoing",
+          url: "https://solscan.io/account/" + wallet.address, source: "balance-change"
+        }));
+        }
+      }
+    } catch (error) {
+      console.error("Scan failed for", wallet.id, error?.message || error);
+    }
+  }
+}
+
+async function getSolTokenBalance(address, token, env) {
+  const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+  const result = await rpcCall(rpc, "getTokenAccountsByOwner", [address, { mint: token.mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
+  let raw = 0n;
+  for (const account of (result.value || [])) {
+    const amount = account.account?.data?.parsed?.info?.tokenAmount?.amount;
+    if (amount) raw += BigInt(amount);
+  }
+  const rawString = raw.toString();
+  return { raw: rawString, amount: Number(rawString) / (10 ** token.decimals) };
+}
+
+async function getSolTokenBalances(address, env) {
+  const balances = {};
+  for (const [symbol, token] of Object.entries(SOL_TOKENS)) {
+    balances[symbol] = await getSolTokenBalance(address, token, env);
+  }
+  return balances;
+}
+
+async function getSolTokenAccounts(address, token, env) {
+  const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+  const result = await rpcCall(rpc, "getTokenAccountsByOwner", [address, { mint: token.mint }, { encoding: "jsonParsed", commitment: "confirmed" }]);
+  return (result.value || []).map(item => item.pubkey);
+}
+
+async function getSolSignatures(address, env, limit = 50) {
+  const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+  return await rpcCall(rpc, "getSignaturesForAddress", [address, { limit, commitment: "confirmed" }]);
+}
+
+async function saveSolTokenBaselines(wallet, balances, env) {
+  for (const symbol of Object.keys(SOL_TOKENS)) {
+    const key = "soltok:" + wallet.id + ":" + symbol;
+    const current = await env.CRYPTO_TRACKER_KV.get(key);
+    if (current !== balances[symbol].raw) {
+      await env.CRYPTO_TRACKER_KV.put(key, balances[symbol].raw);
+    }
+  }
+}
+
+async function initializeSolTokenCursors(wallet, env) {
+  for (const [symbol, token] of Object.entries(SOL_TOKENS)) {
+    const tokenAccounts = await getSolTokenAccounts(wallet.address, token, env);
+    for (const address of [wallet.address, ...tokenAccounts]) {
+      const key = "soltok-sig:" + wallet.id + ":" + symbol + ":" + address;
+      const signatures = await getSolSignatures(address, env, 1);
+      await env.CRYPTO_TRACKER_KV.put(key, signatures.length ? signatures[0].signature : "NONE");
+    }
+  }
+}
+
+async function analyzeSolanaTokenBatch({ wallet, token, signatures, cursor, notificationsEnabled, getTransaction, isDuplicate }) {
+  const unseen = [];
+  for (const item of signatures) {
+    if (cursor && cursor !== "NONE" && item.signature === cursor) break;
+    unseen.push(item);
+  }
+
+  const alerts = [];
+  for (const item of unseen.reverse()) {
+    if (item.err) continue;
+    const tx = await getTransaction(item.signature);
+    if (!tx?.meta) continue;
+    const before = sumOwnedMint(tx.meta.preTokenBalances, wallet.address, token.mint);
+    const after = sumOwnedMint(tx.meta.postTokenBalances, wallet.address, token.mint);
+    const deltaRaw = after - before;
+    if (notificationsEnabled && deltaRaw !== 0n && !(await isDuplicate(item.signature))) {
+      alerts.push({ signature: item.signature, deltaRaw });
+    }
+  }
+
+  return {
+    alerts,
+    unseenCount: unseen.length,
+    nextCursor: signatures.length ? signatures[0].signature : cursor
+  };
+}
+
+async function scanSolTokenTransactions(env) {
+  const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+  for (const wallet of wallets) {
+    for (const [symbol, token] of Object.entries(SOL_TOKENS)) {
+      try {
+        const tokenAccounts = await getSolTokenAccounts(wallet.address, token, env);
+        const addresses = [wallet.address, ...tokenAccounts];
+        for (const address of addresses) {
+          const cursorKey = "soltok-sig:" + wallet.id + ":" + symbol + ":" + address;
+          const cursor = await env.CRYPTO_TRACKER_KV.get(cursorKey);
+          const signatures = await getSolSignatures(address, env, 50);
+          // A missing cursor or NONE means this address had no history when
+          // monitoring was enabled. If it now has signatures (for example, a
+          // newly created associated token account), inspect them so the first
+          // incoming transfer is not silently skipped.
+          if (cursor === null && signatures.length === 0) {
+            await env.CRYPTO_TRACKER_KV.put(cursorKey, "NONE");
+          }
+          const notificationsEnabled = (await env.CRYPTO_TRACKER_KV.get("notifications:" + env.TELEGRAM_USER_ID)) !== "off";
+          const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+          const analysis = await analyzeSolanaTokenBatch({
+            wallet,
+            token,
+            signatures,
+            cursor,
+            notificationsEnabled,
+            getTransaction: signature => rpcCall(rpc, "getTransaction", [signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
+            isDuplicate: async signature => !!(await env.CRYPTO_TRACKER_KV.get("soltok-tx:" + wallet.id + ":" + signature))
+          });
+          for (const alert of analysis.alerts) {
+            const delta = Number(alert.deltaRaw) / (10 ** token.decimals);
+            const alertDirection = delta > 0 ? "incoming" : "outgoing";
+            if (!(await smartAlertAllows(env, env.TELEGRAM_USER_ID, wallet, symbol, alertDirection, Math.abs(delta)))) {
+              await env.CRYPTO_TRACKER_KV.put("soltok-tx:" + wallet.id + ":" + alert.signature, "1");
+              continue;
+            }
+            await sendTelegram(env, env.TELEGRAM_USER_ID,
+              (delta > 0 ? "↗  INCOMING " : "↘  OUTGOING ") + symbol +
+              "\n\nWallet\n" + wallet.label +
+              "\n\nAmount\n" + (delta > 0 ? "+" : "") + formatAmount(delta) + " " + symbol +
+              "\n\nNetwork\nSolana" +
+              "\n\nView transaction\nhttps://solscan.io/tx/" + alert.signature);
+            await env.CRYPTO_TRACKER_KV.put("soltok-tx:" + wallet.id + ":" + alert.signature, "1");
+            const alertId = crypto.randomUUID();
+            await env.CRYPTO_TRACKER_KV.put("activity-alert:" + alertId, JSON.stringify({
+              id: alertId, walletId: wallet.id, wallet: wallet.label,
+              timestamp: Math.floor(Date.now() / 1000), amount: Math.abs(delta),
+              symbol, direction: delta > 0 ? "incoming" : "outgoing",
+              signature: alert.signature, url: "https://solscan.io/tx/" + alert.signature,
+              source: "token-transaction"
+            }));
+          }
+          if (signatures.length && signatures[0].signature !== cursor) {
+            await env.CRYPTO_TRACKER_KV.put(cursorKey, signatures[0].signature);
+          }
+        }
+        const balances = await getSolTokenBalances(wallet.address, env);
+        await saveSolTokenBaselines(wallet, balances, env);
+      } catch (error) {
+        console.error("Solana " + symbol + " transaction scan failed", wallet.id, error?.message || error);
+      }
+    }
+  }
+}
+
+function sumOwnedMint(entries, owner, mint) {
+  let total = 0n;
+  for (const entry of entries || []) {
+    if (entry.mint === mint && entry.owner === owner) {
+      total += BigInt(entry.uiTokenAmount?.amount || "0");
+    }
+  }
+  return total;
+}
+
+async function getMarketPrices(env) {
+  const cacheKey = "market-prices:sol-usdt-usdc";
+  const now = Date.now();
+  const cachedRaw = await env.CRYPTO_TRACKER_KV.get(cacheKey);
+  let cached = null;
+  try { cached = cachedRaw ? JSON.parse(cachedRaw) : null; } catch {}
+  if (cached && now - cached.updatedAt < 60000) {
+    return { prices: cached.prices, source: cached.source + " (cached)", updatedAt: cached.updatedAt };
+  }
+
+  const requestJson = async (url) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const response = await fetch(url, { signal: controller.signal, headers: { "accept": "application/json" } });
+      if (!response.ok) throw new Error("Price provider HTTP " + response.status);
+      return await response.json();
+    } finally { clearTimeout(timer); }
+  };
+
+  try {
+    const data = await requestJson("https://api.coingecko.com/api/v3/simple/price?ids=solana,tether,usd-coin&vs_currencies=usd");
+    const prices = { sol: Number(data.solana?.usd), usdt: Number(data.tether?.usd), usdc: Number(data["usd-coin"]?.usd) };
+    if (Object.values(prices).every(value => Number.isFinite(value) && value > 0)) {
+      const result = { prices, source: "CoinGecko", updatedAt: now };
+      await env.CRYPTO_TRACKER_KV.put(cacheKey, JSON.stringify(result), { expirationTtl: 86400 });
+      return result;
+    }
+  } catch (error) { console.warn("CoinGecko price lookup failed", error?.message || error); }
+
+  try {
+    const data = await requestJson("https://api.binance.com/api/v3/ticker/price?symbol=SOLUSDT");
+    const sol = Number(data.price);
+    if (Number.isFinite(sol) && sol > 0) {
+      const result = { prices: { sol, usdt: 1, usdc: 1 }, source: "Binance SOL/USDT + USD stablecoin peg", updatedAt: now };
+      await env.CRYPTO_TRACKER_KV.put(cacheKey, JSON.stringify(result), { expirationTtl: 86400 });
+      return result;
+    }
+  } catch (error) { console.warn("Binance price lookup failed", error?.message || error); }
+
+  try {
+    const solData = await requestJson("https://api.exchange.coinbase.com/products/SOL-USD/ticker");
+    const prices = { sol: Number(solData.price), usdt: 1, usdc: 1 };
+    if (Object.values(prices).every(value => Number.isFinite(value) && value > 0)) {
+      const result = { prices, source: "Coinbase Exchange", updatedAt: now };
+      await env.CRYPTO_TRACKER_KV.put(cacheKey, JSON.stringify(result), { expirationTtl: 86400 });
+      return result;
+    }
+    throw new Error("Coinbase returned invalid ticker prices");
+  } catch (error) { console.warn("Coinbase price lookup failed", error?.message || error); }
+
+  if (cached?.prices && Number.isFinite(cached.prices.sol)) {
+    return { prices: cached.prices, source: cached.source + " (stale cache)", updatedAt: cached.updatedAt };
+  }
+  return { prices: null, source: "unavailable", updatedAt: null };
+}
+
+async function lookupSolscanWallet(address, env) {
+  if (!env.SOLSCAN_API_KEY) return null;
+  const headers = { accept: "application/json", token: env.SOLSCAN_API_KEY };
+  const base = "https://pro-api.solscan.io/v2.0";
+  const metadataResponse = await fetch(base + "/account/metadata?address=" + encodeURIComponent(address), { headers });
+  if (metadataResponse.ok) {
+    const result = await metadataResponse.json();
+    if (!result?.success) {
+      const detail = result?.errors?.message || result?.message || "API returned success=false";
+      throw new Error("Solscan metadata: " + detail);
+    }
+    return result.data || null;
+  }
+  if (metadataResponse.status !== 401 && metadataResponse.status !== 403) {
+    if (metadataResponse.status === 404) return null;
+    let detail = "";
+    try { const body = await metadataResponse.json(); detail = body?.errors?.message || body?.message || ""; } catch {}
+    throw new Error("Solscan metadata HTTP " + metadataResponse.status + (detail ? ": " + detail : ""));
+  }
+
+  // Metadata is restricted on some API plans. Try the less descriptive account detail endpoint.
+  const detailResponse = await fetch(base + "/account/detail?address=" + encodeURIComponent(address), { headers });
+  if (!detailResponse.ok) {
+    let detail = "";
+    try { const body = await detailResponse.json(); detail = body?.errors?.message || body?.message || ""; } catch {}
+    throw new Error("Solscan metadata access restricted (HTTP " + metadataResponse.status + "); account detail fallback HTTP " + detailResponse.status + (detail ? ": " + detail : ""));
+  }
+  const detailResult = await detailResponse.json();
+  if (!detailResult?.success) {
+    const detail = detailResult?.errors?.message || detailResult?.message || "API returned success=false";
+    throw new Error("Solscan account detail: " + detail);
+  }
+  const account = detailResult.data || {};
+  return {
+    account_address: account.account || address,
+    account_type: account.type || "unknown",
+    owner_program: account.owner_program || "",
+    executable: !!account.executable,
+    is_oncurve: account.is_oncurve,
+    account_tags: [],
+    _source: "account_detail"
+  };
+}
+
+async function lookupOpenSolanaLabel(address, env) {
+  const key = "open-solana-labels:v1";
+  let csv = await env.CRYPTO_TRACKER_KV.get(key);
+  if (!csv) {
+    const response = await fetch("https://raw.githubusercontent.com/prettydeath/wallet-attribution/main/data/solana.csv");
+    if (!response.ok) throw new Error("Public label source HTTP " + response.status);
+    csv = await response.text();
+    if (!csv.startsWith("address,network,entity,label,")) throw new Error("Public label source format changed");
+    await env.CRYPTO_TRACKER_KV.put(key, csv, { expirationTtl: 21600 });
+  }
+  const lines = csv.split(/\r?\n/);
+  const headers = lines.shift().split(",");
+  const ix = Object.fromEntries(headers.map((v, i) => [v, i]));
+  for (const line of lines) {
+    const f = line.split(",");
+    if (f[ix.address] !== address || f[ix.network] !== "solana" || f[ix.confidence] !== "high") continue;
+    if (!["official", "onchain-event"].includes(f[ix.method])) continue;
+    if (!["exchange", "sanctioned", "frozen"].includes(f[ix.category])) continue;
+    return { label: f[ix.label] || f[ix.entity] || f[ix.category], category: f[ix.category], tags: (f[ix.tags] || "").split(";").filter(Boolean), source: f[ix.source] || "", sourceUrl: f[ix.source_url] || "" };
+  }
+  return null;
+}
+
+function applyOpenSolanaLabel(wallet, label) {
+  wallet.externalLabel = label.label;
+  wallet.externalTags = label.tags;
+  wallet.externalType = label.category;
+  wallet.externalSource = label.source;
+  wallet.externalSourceUrl = label.sourceUrl;
+  wallet.identification = "open_labels";
+  if (label.category === "exchange") wallet.category = "exchange";
+  if (!wallet.userLabel) wallet.label = label.label.slice(0, 40);
+}
+function normalizeSolscanTags(value) {
+  if (Array.isArray(value)) return value.map(tag => String(tag)).filter(Boolean);
+  if (typeof value === "string") return value.split(/[,;|]/).map(tag => tag.trim()).filter(Boolean);
+  return [];
+}
+
+function inferWalletCategory(metadata) {
+  const tags = normalizeSolscanTags(metadata?.account_tags).map(tag => tag.toLowerCase());
+  const text = tags.join(" ") + " " + String(metadata?.account_type || "").toLowerCase();
+  if (/exchange|cex|centralized|custod/.test(text)) return "exchange";
+  if (/gambling|casino|betting/.test(text)) return "casino";
+  if (/defi|dex|protocol|pool|lending|staking/.test(text)) return "defi";
+  if (/payment|processor/.test(text)) return "payment";
+  return "unknown";
+}
+
+async function getNativeBalance(wallet, env) {
+  const { chain, address } = wallet;
+
+  if (chain === "eth" || chain === "bsc") {
+    if (chain === "eth") {
+      const hex = await ethRpcCall(env, "eth_getBalance", [address, "latest"]);
+      return (Number(BigInt(hex)) / 1e18).toString();
+    }
+    const rpc = env.BSC_RPC_URL || "https://bsc-rpc.publicnode.com";
+    const hex = await rpcCall(rpc, "eth_getBalance", [address, "latest"]);
+    return (Number(BigInt(hex)) / 1e18).toString();
+  }
+
+  if (chain === "tron") {
+    const base = env.TRON_API_URL || "https://api.trongrid.io";
+    const response = await fetch(base + "/v1/accounts/" + address);
+    if (!response.ok) throw new Error("TRON API HTTP " + response.status);
+    const data = await response.json();
+    return (Number(data.data?.[0]?.balance ?? 0) / 1e6).toString();
+  }
+
+  if (chain === "btc") {
+    const response = await fetch("https://mempool.space/api/address/" + address);
+    if (!response.ok) throw new Error("Bitcoin API HTTP " + response.status);
+    const data = await response.json();
+    const sats =
+      data.chain_stats.funded_txo_sum - data.chain_stats.spent_txo_sum +
+      data.mempool_stats.funded_txo_sum - data.mempool_stats.spent_txo_sum;
+    return (sats / 1e8).toString();
+  }
+
+  if (chain === "sol") {
+    const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+    const result = await rpcCall(rpc, "getBalance", [address, { commitment: "confirmed" }]);
+    return (Number(result.value) / 1e9).toString();
+  }
+
+  return null;
+}
+
+async function rpcCall(url, method, params) {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  if (!response.ok) throw new Error("RPC HTTP " + response.status);
+  const data = await response.json();
+  if (data.error) throw new Error(data.error.message || "RPC error");
+  return data.result;
+}
+
+async function setTelegramMiniAppMenu(env, chatId) {
+  await fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/setChatMenuButton", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      chat_id: chatId,
+      menu_button: {
+        type: "web_app",
+        text: "Open App",
+        web_app: { url: "https://crypto-wallet-tracker.haavard2k12.workers.dev/app" }
+      }
+    })
+  });
+}
+
+async function validateTelegramInitData(initData, env) {
+  if (!initData || !env.TELEGRAM_BOT_TOKEN) return null;
+  const params = new URLSearchParams(initData);
+  const receivedHash = params.get("hash");
+  if (!receivedHash) return null;
+  params.delete("hash");
+  const authDate = Number(params.get("auth_date"));
+  if (!authDate || Math.abs(Date.now() / 1000 - authDate) > 86400) return null;
+  const checkString = [...params.entries()].sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, value]) => key + "=" + value).join("\n");
+  const encoder = new TextEncoder();
+  const secretKey = await crypto.subtle.importKey("raw", encoder.encode("WebAppData"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const secret = await crypto.subtle.sign("HMAC", secretKey, encoder.encode(env.TELEGRAM_BOT_TOKEN));
+  const signingKey = await crypto.subtle.importKey("raw", secret, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const signature = await crypto.subtle.sign("HMAC", signingKey, encoder.encode(checkString));
+  const calculatedHash = [...new Uint8Array(signature)].map(b => b.toString(16).padStart(2, "0")).join("");
+  if (calculatedHash.length !== receivedHash.length) return null;
+  let diff = 0;
+  for (let i = 0; i < calculatedHash.length; i++) diff |= calculatedHash.charCodeAt(i) ^ receivedHash.charCodeAt(i);
+  if (diff !== 0) return null;
+  let user;
+  try { user = JSON.parse(params.get("user") || "null"); } catch { return null; }
+  if (!user?.id || String(user.id) !== String(env.TELEGRAM_USER_ID)) return null;
+  return user;
+}
+
+function premiumWelcome() {
+  return "◈  LOANSCAMTRACKER\nSMART WALLET MONITORING\n\nYour Solana assets. One clear overview.\n\n●  SYSTEM ONLINE\nAssets monitored: SOL · USDT · USDC";
+}
+
+function mainMenuKeyboard() {
+  return {
+    keyboard: [[{ text: "◈  OPEN LOANSCAMTRACKER", web_app: { url: "https://crypto-wallet-tracker.haavard2k12.workers.dev/app" } }]],
+    resize_keyboard: true,
+    is_persistent: true
+  };
+}
+
+function submenuKeyboard() {
+  return { inline_keyboard: [
+    [{ text: "⌂  Main Menu", callback_data: "home" }]
+  ] };
+}
+
+async function answerTelegramCallback(env, callbackId) {
+  await fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/answerCallbackQuery", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ callback_query_id: callbackId })
+  });
+}
+
+async function editTelegramMessage(env, chatId, messageId, text, replyMarkup) {
+  await fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/editMessageText", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, message_id: messageId, text, reply_markup: replyMarkup })
+  });
+}
+
+async function smartAlertAllows(env, userId, wallet, symbol, direction, amount) {
+  const raw = await env.CRYPTO_TRACKER_KV.get("smart-alert-rule:" + userId);
+  if (!raw) return true;
+  let rule; try { rule = JSON.parse(raw); } catch { return true; }
+  if (!rule.enabled) return true;
+  if (rule.asset !== "all" && rule.asset !== symbol) return false;
+  if (rule.direction !== "all" && rule.direction !== direction) return false;
+  if (rule.walletId !== "all" && rule.walletId !== wallet.id) return false;
+  const minimum = Number(rule.minUsd || 0);
+  if (minimum <= 0) return true;
+  if (symbol === "USDT" || symbol === "USDC") return Number(amount) >= minimum;
+  const market = await getMarketPrices(env);
+  return Number(amount) * Number(market.prices?.sol || 0) >= minimum;
+}
+
+async function sendTelegram(env, chatId, text, replyMarkup) {
+  if (!env.TELEGRAM_BOT_TOKEN) throw new Error("Missing TELEGRAM_BOT_TOKEN secret");
+  const payload = { chat_id: chatId, text };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+  const response = await fetch("https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN + "/sendMessage", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  if (!response.ok) console.error("Telegram send failed:", await response.text());
+}
+
+function formatAmount(value) {
+  return Number(value).toLocaleString("en-US", { maximumFractionDigits: 8 });
+}
++Number(x.totalUsd).toLocaleString("en-US",{maximumFractionDigits:2})+'</div></div>').join("");
+  document.getElementById("analyticsNote").textContent="Daily snapshots are retained for up to 90 days. Values use prices recorded at snapshot time.";
+ }catch(e){chart.innerHTML='<div class="error">'+esc(e.message||"Unable to load analytics.")+'</div>';list.innerHTML="";}
+}
 document.querySelectorAll("nav button").forEach(button=>button.addEventListener("click",()=>{document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===button));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===button.dataset.page));if(button.dataset.page==="activity")loadActivity();if(button.dataset.page==="wallets")loadDashboard();}));
 document.addEventListener("click",event=>{const copy=event.target.closest("[data-copy]");if(copy){const address=copy.dataset.copy;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(address).then(()=>{copy.textContent="Copied";setTimeout(()=>copy.textContent="Copy address",1400);}).catch(()=>window.prompt("Copy wallet address",address));}else{window.prompt("Copy wallet address",address);}return;}const remove=event.target.closest("[data-remove]");if(remove){removeWallet(remove.dataset.remove);return;}const wallet=event.target.closest("[data-wallet]");if(wallet){openWalletDetails(wallet.dataset.wallet);return;}const profileButton=event.target.closest("[data-profile-address]");if(profileButton){openCounterpartyProfile(profileButton.dataset.profileAddress);return;}const closeProfile=event.target.closest("[data-close-profile]");if(closeProfile){const p=document.getElementById("counterpartyProfile");if(p)p.style.display="none";return;}const identifyButton=event.target.closest("[data-identify-address]");if(identifyButton){const address=identifyButton.dataset.identifyAddress;identifyButton.disabled=true;identifyButton.textContent="Checking…";api("/api/counterparty-labels",{action:"identify",address}).then(result=>{if(result.label){window.counterpartyLabels[address]=result.label;window.alert("Identified: "+result.label.label+" ("+result.label.category+")");}else{window.alert("No verified public label found for this address.");}renderActivity();}).catch(e=>window.alert(e.message)).finally(()=>{identifyButton.disabled=false;identifyButton.textContent="Identify";});return;}const labelButton=event.target.closest("[data-label-address]");if(labelButton){const address=labelButton.dataset.labelAddress;const current=window.counterpartyLabels[address]||{};const label=window.prompt("Name this counterparty",current.label||"");if(label&&label.trim()){const category=window.prompt("Category: exchange, casino, defi, payment, personal or other",current.category||"other")||"other";api("/api/counterparty-labels",{action:"save",address,label:label.trim(),category}).then(()=>loadCounterpartyLabels().then(renderActivity)).catch(e=>window.alert(e.message));}return;}const refresh=event.target.closest("[data-refresh]");if(refresh){if(refresh.dataset.refresh==="activity")loadActivity();else if(refresh.dataset.refresh==="recent")loadRecentAlerts(true);else loadDashboard();}});
 document.getElementById("backToWallets").addEventListener("click",()=>{document.querySelectorAll(".page").forEach(p=>p.classList.toggle("active",p.id==="wallets"));document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("active",b.dataset.page==="wallets"));});
