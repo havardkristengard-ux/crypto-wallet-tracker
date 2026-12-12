@@ -459,6 +459,84 @@ async function handleTelegramUpdate(update, env) {
       "\n\nAmount\n-10.00 USDC\n\nNetwork\nSolana\n\nDette er kun en test. Ingen ekte transaksjon eller saldoendring.");
   }
 
+  if (command === "/testpublic") {
+    // Read-only test of the live token scanner against the first registered Solana watchlist wallet.
+    // Uses real RPC signatures/transactions and the exact analyzer used by cron; no KV writes.
+    try {
+      const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+      if (!wallets.length) {
+        return sendTelegram(env, chatId, "Ingen Solana-lommebøker finnes i watchlisten. Legg til en offentlig adresse først.");
+      }
+      const wallet = wallets[0];
+      const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+      const results = [];
+
+      for (const [symbol, token] of Object.entries(SOL_TOKENS)) {
+        const tokenAccounts = await getSolTokenAccounts(wallet.address, token, env);
+        const addresses = [...new Set([wallet.address, ...tokenAccounts])];
+        let signatureCount = 0;
+        let transactionCount = 0;
+        const detected = [];
+
+        for (const address of addresses) {
+          const signatures = await getSolSignatures(address, env, 5);
+          signatureCount += signatures.length;
+          if (!signatures.length) continue;
+
+          const analysis = await analyzeSolanaTokenBatch({
+            wallet,
+            token,
+            signatures,
+            cursor: "NONE",
+            notificationsEnabled: true,
+            getTransaction: async signature => {
+              const tx = await rpcCall(rpc, "getTransaction", [signature, {
+                encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0
+              }]);
+              if (tx?.meta) transactionCount++;
+              return tx;
+            },
+            isDuplicate: async () => false
+          });
+          detected.push(...analysis.alerts);
+        }
+
+        results.push({
+          symbol,
+          addresses: addresses.length,
+          signatures: signatureCount,
+          transactions: transactionCount,
+          changes: detected.length,
+          latestChange: detected.length ? detected[detected.length - 1] : null
+        });
+      }
+
+      const lines = results.map(result => {
+        const latest = result.latestChange;
+        const changeText = latest
+          ? (latest.deltaRaw > 0n ? "INCOMING +" : "OUTGOING ") +
+            formatAmount(Math.abs(Number(latest.deltaRaw)) / (10 ** SOL_TOKENS[result.symbol].decimals)) + " " + result.symbol
+          : "Ingen tokenendring funnet i de siste signaturene";
+        return result.symbol + "\nAdresser undersøkt: " + result.addresses +
+          "\nSignaturer hentet: " + result.signatures +
+          "\nTransaksjoner lest: " + result.transactions +
+          "\nTokenendringer funnet: " + result.changes +
+          "\nSiste endring: " + changeText;
+      });
+
+      return sendTelegram(env, chatId,
+        "🔬 OFFENTLIG LOMMEBOK — LIVE SKANNETEST\n\nWallet\n" + wallet.label +
+        "\nAdresse\n" + wallet.address +
+        "\n\n" + lines.join("\n\n────────────\n\n") +
+        "\n\nBrukte ekte RPC-data og samme analysefunksjon som cron. Kun lesetilgang; ingen KV- eller saldoendringer.");
+    } catch (error) {
+      console.error("Public wallet scan test failed", error?.message || error);
+      return sendTelegram(env, chatId,
+        "❌ OFFENTLIG LOMMEBOK-TEST FEILET\n\n" + (error?.message || "Ukjent RPC-feil") +
+        "\n\nIngen lommebok eller saldo er endret.");
+    }
+  }
+
   if (command === "/testrpc") {
     // Read-only live RPC check against the public USDC mint; no wallet is modified.
     try {
