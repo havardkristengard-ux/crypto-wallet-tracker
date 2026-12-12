@@ -35,6 +35,27 @@ export default {
       return new Response(MINI_APP_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
     }
 
+    if (url.pathname === "/api/analytics" && request.method === "POST") {
+      try {
+        const { initData } = await request.json();
+        const user = await validateTelegramInitData(initData, env);
+        if (!user) return Response.json({ error: "Unauthorized" }, { status: 401 });
+        const listing = await env.CRYPTO_TRACKER_KV.list({ prefix: "portfolio-snapshot:", limit: 100 });
+        const history = [];
+        for (const key of listing.keys) {
+          const raw = await env.CRYPTO_TRACKER_KV.get(key.name);
+          if (raw) { try { history.push(JSON.parse(raw)); } catch {} }
+        }
+        history.sort((a, b) => a.timestamp - b.timestamp);
+        const first = history.length ? Number(history[0].totalUsd) : null;
+        const latest = history.length ? Number(history[history.length - 1].totalUsd) : null;
+        return Response.json({ ok: true, history, firstValue: first, latestValue: latest, changeUsd: first === null ? null : latest - first, changePercent: first > 0 ? ((latest - first) / first) * 100 : null });
+      } catch (error) {
+        console.error("Portfolio analytics error", error?.message || error);
+        return Response.json({ error: "Unable to load portfolio analytics" }, { status: 500 });
+      }
+    }
+
     if (url.pathname === "/api/dashboard" && request.method === "POST") {
       try {
         const { initData } = await request.json();
@@ -419,6 +440,7 @@ export default {
         }
       });
       console.log("[CRON] Solana monitoring finished", runId, "durationMs", Date.now() - startedAt);
+      try { await recordPortfolioSnapshot(env); } catch (error) { console.error("[CRON] Portfolio snapshot failed", error?.message || error); }
       const statusKey = "monitoring:last-run";
       const previousStatus = await env.CRYPTO_TRACKER_KV.get(statusKey);
       const previousTime = previousStatus ? Number(JSON.parse(previousStatus).timestamp || 0) : 0;
@@ -432,6 +454,23 @@ export default {
     })());
   },
 };
+
+async function recordPortfolioSnapshot(env) {
+  const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+  if (!wallets.length) return;
+  const day = new Date().toISOString().slice(0, 10);
+  const key = "portfolio-snapshot:" + day;
+  if (await env.CRYPTO_TRACKER_KV.get(key)) return;
+  const market = await getMarketPrices(env);
+  if (!market.prices) return;
+  let sol = 0, usdt = 0, usdc = 0;
+  for (const wallet of wallets) {
+    const [native, tokens] = await Promise.all([getNativeBalance(wallet, env), getSolTokenBalances(wallet.address, env)]);
+    sol += Number(native || 0); usdt += Number(tokens.USDT.amount || 0); usdc += Number(tokens.USDC.amount || 0);
+  }
+  const totalUsd = sol * market.prices.sol + usdt * market.prices.usdt + usdc * market.prices.usdc;
+  await env.CRYPTO_TRACKER_KV.put(key, JSON.stringify({ date: day, timestamp: Date.now(), totalUsd, sol, usdt, usdc, walletCount: wallets.length, prices: market.prices }), { expirationTtl: 7776000 });
+}
 
 const MINI_APP_HTML = `<!doctype html>
 <html lang="en"><head>
@@ -460,6 +499,12 @@ h1{font-size:12px;color:var(--muted);letter-spacing:1.4px;font-weight:700;margin
 <div class="sectionhead"><h2>YOUR WALLETS</h2><button class="btn" data-refresh="dashboard">↻ Refresh</button></div><div id="dashboardWallets" class="loading">Loading wallets…</div>
 <div class="sectionhead"><h2>RECENT TRANSACTIONS</h2><button class="btn" data-refresh="recent">↻ Refresh</button></div>
 <div id="recentAlerts" class="loading">Loading recent alerts…</div><div id="recentHistoryNote" class="muted" style="margin:8px 2px 18px">Last 20 days · Tap Refresh to load history.</div>
+</section>
+<section id="analytics" class="page">
+<div class="sectionhead"><div><h2>PORTFOLIO ANALYTICS</h2><div class="muted">Daily snapshots · 90-day history</div></div><button class="btn" data-refresh="analytics">↻ Refresh</button></div>
+<div class="wallet-summary"><div><span>LATEST VALUE</span><b id="analyticsLatest">—</b></div><div><span>CHANGE</span><b id="analyticsChange">—</b></div><div><span>DATA POINTS</span><b id="analyticsCount">0</b></div></div>
+<div class="card"><div class="sectionhead" style="margin-top:4px"><h2>VALUE HISTORY</h2></div><div id="analyticsChart" class="loading">Loading portfolio history…</div><div id="analyticsNote" class="muted" style="margin-top:10px">A daily snapshot is recorded automatically.</div></div>
+<div class="sectionhead"><h2>DAILY BREAKDOWN</h2></div><div id="analyticsHistory" class="loading">Loading history…</div>
 </section>
 <section id="wallets" class="page">
 <div class="sectionhead"><div><h2>WALLET DIRECTORY</h2><div class="muted" id="walletCount">Loading tracked wallets…</div></div><button class="btn" data-refresh="wallets">↻ Refresh</button></div>
@@ -500,7 +545,7 @@ h1{font-size:12px;color:var(--muted);letter-spacing:1.4px;font-weight:700;margin
 <button id="saveSmartAlert" class="btn primary full">Save smart alert rules</button><div id="smartAlertStatus" class="muted" style="margin-top:10px">Smart filter is off.</div>
 </div></section>
 <section id="settings" class="page"><h1>SETTINGS</h1><div class="card"><div class="settingrow"><div><div class="walletname">Network</div><div class="muted">Solana Mainnet</div></div><span class="hint">ACTIVE</span></div><div class="settingrow"><div><div class="walletname">Monitored assets</div><div class="muted">SOL · USDT · USDC</div></div></div><div class="settingrow"><div><div class="walletname">Refresh interval</div><div class="muted">60 seconds</div></div></div><div class="settingrow"><div><div class="walletname">Security</div><div class="muted">Telegram account verification</div></div><span class="hint">ON</span></div></div></section>
-<nav><button class="active" data-page="dashboard"><i>▦</i>Home</button><button data-page="wallets"><i>◉</i>Wallets</button><button data-page="activity"><i>⇄</i>Activity</button><button data-page="alerts"><i>♧</i>Alerts</button><button data-page="settings"><i>⚙</i>Settings</button></nav>
+<nav style="grid-template-columns:repeat(6,1fr)"><button class="active" data-page="dashboard"><i>▦</i>Home</button><button data-page="analytics"><i>▥</i>Analytics</button><button data-page="wallets"><i>◉</i>Wallets</button><button data-page="activity"><i>⇄</i>Activity</button><button data-page="alerts"><i>♧</i>Alerts</button><button data-page="settings"><i>⚙</i>Settings</button></nav>
 <script>
 "use strict";
 const tg=window.Telegram&&window.Telegram.WebApp;
@@ -635,8 +680,25 @@ async function loadNotificationSetting(){try{const d=await api("/api/dashboard")
 window.counterpartyLabels={};
 async function loadCounterpartyLabels(){try{const data=await api("/api/counterparty-labels");window.counterpartyLabels=data.labels||{};}catch(error){console.warn("Counterparty labels unavailable",error);}}
 loadCounterpartyLabels();
-document.querySelectorAll("nav button").forEach(button=>button.addEventListener("click",()=>{document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===button));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===button.dataset.page));if(button.dataset.page==="activity")loadActivity();if(button.dataset.page==="wallets")loadDashboard();}));
-document.addEventListener("click",event=>{const copy=event.target.closest("[data-copy]");if(copy){const address=copy.dataset.copy;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(address).then(()=>{copy.textContent="Copied";setTimeout(()=>copy.textContent="Copy address",1400);}).catch(()=>window.prompt("Copy wallet address",address));}else{window.prompt("Copy wallet address",address);}return;}const remove=event.target.closest("[data-remove]");if(remove){removeWallet(remove.dataset.remove);return;}const wallet=event.target.closest("[data-wallet]");if(wallet){openWalletDetails(wallet.dataset.wallet);return;}const profileButton=event.target.closest("[data-profile-address]");if(profileButton){openCounterpartyProfile(profileButton.dataset.profileAddress);return;}const closeProfile=event.target.closest("[data-close-profile]");if(closeProfile){const p=document.getElementById("counterpartyProfile");if(p)p.style.display="none";return;}const identifyButton=event.target.closest("[data-identify-address]");if(identifyButton){const address=identifyButton.dataset.identifyAddress;identifyButton.disabled=true;identifyButton.textContent="Checking…";api("/api/counterparty-labels",{action:"identify",address}).then(result=>{if(result.label){window.counterpartyLabels[address]=result.label;window.alert("Identified: "+result.label.label+" ("+result.label.category+")");}else{window.alert("No verified public label found for this address.");}renderActivity();}).catch(e=>window.alert(e.message)).finally(()=>{identifyButton.disabled=false;identifyButton.textContent="Identify";});return;}const labelButton=event.target.closest("[data-label-address]");if(labelButton){const address=labelButton.dataset.labelAddress;const current=window.counterpartyLabels[address]||{};const label=window.prompt("Name this counterparty",current.label||"");if(label&&label.trim()){const category=window.prompt("Category: exchange, casino, defi, payment, personal or other",current.category||"other")||"other";api("/api/counterparty-labels",{action:"save",address,label:label.trim(),category}).then(()=>loadCounterpartyLabels().then(renderActivity)).catch(e=>window.alert(e.message));}return;}const refresh=event.target.closest("[data-refresh]");if(refresh){if(refresh.dataset.refresh==="activity")loadActivity();else if(refresh.dataset.refresh==="recent")loadRecentAlerts(true);else loadDashboard();}});
+async function loadAnalytics(){
+ const chart=document.getElementById("analyticsChart"),list=document.getElementById("analyticsHistory");
+ if(!chart||!list)return;
+ chart.textContent="Loading portfolio history…";list.textContent="Loading history…";
+ try{
+  const data=await api("/api/analytics"),items=data.history||[];
+  document.getElementById("analyticsCount").textContent=String(items.length);
+  document.getElementById("analyticsLatest").textContent=data.latestValue===null?"—":"$"+Number(data.latestValue).toLocaleString("en-US",{maximumFractionDigits:2});
+  const change=document.getElementById("analyticsChange");
+  change.textContent=data.changeUsd===null?"—":(data.changeUsd>=0?"+":"−")+"$"+Math.abs(data.changeUsd).toLocaleString("en-US",{maximumFractionDigits:2})+(data.changePercent===null?"":" ("+(data.changePercent>=0?"+":"")+data.changePercent.toFixed(2)+"%)");
+  if(!items.length){chart.innerHTML='<div class="empty">No snapshots yet. The first snapshot is recorded by the next scheduled scan.</div>';list.innerHTML="";document.getElementById("analyticsNote").textContent="History begins with the first successful daily snapshot.";return;}
+  const recent=items.slice(-30),values=recent.map(x=>Number(x.totalUsd)||0),max=Math.max(...values,1);
+  chart.innerHTML='<div style="height:150px;display:flex;align-items:flex-end;gap:4px;border-bottom:1px solid #26364d;padding:8px 0">'+recent.map(x=>'<div title="'+esc(x.date)+' · $'+Number(x.totalUsd).toFixed(2)+'" style="flex:1;min-width:3px;height:'+Math.max(3,(Number(x.totalUsd)/max)*135)+'px;background:#60a5fa;border-radius:4px 4px 0 0"></div>').join("")+'</div><div class="muted" style="display:flex;justify-content:space-between;margin-top:7px"><span>'+esc(recent[0].date)+'</span><span>'+esc(recent[recent.length-1].date)+'</span></div>';
+  list.innerHTML=items.slice().reverse().map(x=>'<div class="tx"><div class="txmain"><div class="txname">'+esc(x.date)+'</div><div class="txmeta">'+Number(x.walletCount||0)+' wallets · '+fmt(x.sol)+' SOL · '+fmt(x.usdt)+' USDT · '+fmt(x.usdc)+' USDC</div></div><div class="txamount">$'+Number(x.totalUsd).toLocaleString("en-US",{maximumFractionDigits:2})+'</div></div>').join("");
+  document.getElementById("analyticsNote").textContent="Daily snapshots are retained for up to 90 days. Values use prices recorded at snapshot time.";
+ }catch(e){chart.innerHTML='<div class="error">'+esc(e.message||"Unable to load analytics.")+'</div>';list.innerHTML="";}
+}
+document.querySelectorAll("nav button").forEach(button=>button.addEventListener("click",()=>{document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===button));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===button.dataset.page));if(button.dataset.page==="activity")loadActivity();if(button.dataset.page==="analytics")loadAnalytics();if(button.dataset.page==="wallets")loadDashboard();}));
+document.addEventListener("click",event=>{const copy=event.target.closest("[data-copy]");if(copy){const address=copy.dataset.copy;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(address).then(()=>{copy.textContent="Copied";setTimeout(()=>copy.textContent="Copy address",1400);}).catch(()=>window.prompt("Copy wallet address",address));}else{window.prompt("Copy wallet address",address);}return;}const remove=event.target.closest("[data-remove]");if(remove){removeWallet(remove.dataset.remove);return;}const wallet=event.target.closest("[data-wallet]");if(wallet){openWalletDetails(wallet.dataset.wallet);return;}const profileButton=event.target.closest("[data-profile-address]");if(profileButton){openCounterpartyProfile(profileButton.dataset.profileAddress);return;}const closeProfile=event.target.closest("[data-close-profile]");if(closeProfile){const p=document.getElementById("counterpartyProfile");if(p)p.style.display="none";return;}const identifyButton=event.target.closest("[data-identify-address]");if(identifyButton){const address=identifyButton.dataset.identifyAddress;identifyButton.disabled=true;identifyButton.textContent="Checking…";api("/api/counterparty-labels",{action:"identify",address}).then(result=>{if(result.label){window.counterpartyLabels[address]=result.label;window.alert("Identified: "+result.label.label+" ("+result.label.category+")");}else{window.alert("No verified public label found for this address.");}renderActivity();}).catch(e=>window.alert(e.message)).finally(()=>{identifyButton.disabled=false;identifyButton.textContent="Identify";});return;}const labelButton=event.target.closest("[data-label-address]");if(labelButton){const address=labelButton.dataset.labelAddress;const current=window.counterpartyLabels[address]||{};const label=window.prompt("Name this counterparty",current.label||"");if(label&&label.trim()){const category=window.prompt("Category: exchange, casino, defi, payment, personal or other",current.category||"other")||"other";api("/api/counterparty-labels",{action:"save",address,label:label.trim(),category}).then(()=>loadCounterpartyLabels().then(renderActivity)).catch(e=>window.alert(e.message));}return;}const refresh=event.target.closest("[data-refresh]");if(refresh){if(refresh.dataset.refresh==="analytics")loadAnalytics();else if(refresh.dataset.refresh==="activity")loadActivity();else if(refresh.dataset.refresh==="recent")loadRecentAlerts(true);else loadDashboard();}});
 document.getElementById("backToWallets").addEventListener("click",()=>{document.querySelectorAll(".page").forEach(p=>p.classList.toggle("active",p.id==="wallets"));document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("active",b.dataset.page==="wallets"));});
 document.getElementById("refreshWalletActivity").addEventListener("click",()=>{const active=document.getElementById("walletDetailCard").querySelector("[data-wallet]");if(active)openWalletDetails(active.dataset.wallet);});
 document.getElementById("walletSearch").addEventListener("input",renderManagedWallets);
