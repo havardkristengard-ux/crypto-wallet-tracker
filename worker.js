@@ -460,39 +460,62 @@ async function handleTelegramUpdate(update, env) {
   }
 
   if (command === "/testscan") {
-    // Isolated test path: never reads or writes real wallet monitoring keys.
+    // Uses the same signature selection and token-delta analyzer as the live scanner.
+    // All state is isolated under testscan: keys; mocked RPC data only.
     const testPrefix = "testscan:" + env.TELEGRAM_USER_ID + ":";
     const cursorKey = testPrefix + "cursor";
     const simulatedSignature = "SIM_" + crypto.randomUUID();
     const dedupeKey = testPrefix + "tx:" + simulatedSignature;
+    const testWallet = { id: "DEMO", address: "DemoOwner111111111111111111111111111111111", label: "DEMO WALLET (SIMULERT)" };
+    const testToken = { mint: "DemoMint111111111111111111111111111111111", decimals: 6 };
+    const simulatedSignatures = [{ signature: simulatedSignature, err: null }];
+    const simulatedTransaction = {
+      meta: {
+        preTokenBalances: [{ mint: testToken.mint, owner: testWallet.address, uiTokenAmount: { amount: "0" } }],
+        postTokenBalances: [{ mint: testToken.mint, owner: testWallet.address, uiTokenAmount: { amount: "1230000" } }]
+      }
+    };
     const previousCursor = await env.CRYPTO_TRACKER_KV.get(cursorKey);
-
-    // First scan pass: detect the new simulated signature and send one alert.
-    let detected = simulatedSignature !== previousCursor;
-    let alertSent = false;
-    if (detected && !(await env.CRYPTO_TRACKER_KV.get(dedupeKey))) {
+    const analysis = await analyzeSolanaTokenBatch({
+      wallet: testWallet,
+      token: testToken,
+      signatures: simulatedSignatures,
+      cursor: previousCursor,
+      notificationsEnabled: true,
+      getTransaction: async () => simulatedTransaction,
+      isDuplicate: async () => !!(await env.CRYPTO_TRACKER_KV.get(dedupeKey))
+    });
+    const alert = analysis.alerts[0];
+    if (alert) {
       await sendTelegram(env, chatId,
-        "🧪 TESTSCAN — TRANSAKSJON OPPDAGET\n\nWallet\nDEMO WALLET (SIMULERT)\n\nAmount\n+1.23 SOL\n\nDette er en simulering. Ingen ekte transaksjon eller saldoendring.");
+        "🧪 TESTSCAN — TRANSAKSJON OPPDAGET\n\nWallet\n" + testWallet.label +
+        "\n\nAmount\n+" + formatAmount(Number(alert.deltaRaw) / (10 ** testToken.decimals)) +
+        " DEMO TOKEN\n\nDette er simulerte RPC-data. Ingen ekte transaksjon eller saldoendring.");
       await env.CRYPTO_TRACKER_KV.put(dedupeKey, "1", { expirationTtl: 86400 });
-      alertSent = true;
     }
-    if (detected) {
-      await env.CRYPTO_TRACKER_KV.put(cursorKey, simulatedSignature, { expirationTtl: 86400 });
+    if (analysis.nextCursor && analysis.nextCursor !== previousCursor) {
+      await env.CRYPTO_TRACKER_KV.put(cursorKey, analysis.nextCursor, { expirationTtl: 86400 });
     }
 
-    // Second pass replays the exact same signature to verify cursor + dedupe.
+    // Replay the same signature through the production analyzer to check cursor + dedupe.
     const replayCursor = await env.CRYPTO_TRACKER_KV.get(cursorKey);
-    const replayDetected = simulatedSignature !== replayCursor;
-    const replayAlreadySeen = !!(await env.CRYPTO_TRACKER_KV.get(dedupeKey));
-    const duplicateSuppressed = !replayDetected || replayAlreadySeen;
+    const replay = await analyzeSolanaTokenBatch({
+      wallet: testWallet,
+      token: testToken,
+      signatures: simulatedSignatures,
+      cursor: replayCursor,
+      notificationsEnabled: true,
+      getTransaction: async () => simulatedTransaction,
+      isDuplicate: async () => !!(await env.CRYPTO_TRACKER_KV.get(dedupeKey))
+    });
 
     return sendTelegram(env, chatId,
-      "🧪 TESTSCAN RESULTAT\n\n" +
-      "Transaksjon oppdaget: " + (detected ? "JA" : "NEI") + "\n" +
-      "Testvarsel sendt: " + (alertSent ? "JA" : "NEI") + "\n" +
+      "🧪 TESTSCAN RESULTAT (LIVE ANALYSER)\n\n" +
+      "Transaksjon oppdaget: " + (analysis.alerts.length ? "JA" : "NEI") + "\n" +
+      "Testvarsel sendt: " + (alert ? "JA" : "NEI") + "\n" +
       "Cursor oppdatert: " + (replayCursor === simulatedSignature ? "JA" : "NEI") + "\n" +
-      "Duplikat blokkert ved replay: " + (duplicateSuppressed ? "JA" : "NEI") +
-      "\n\nKun testdata med egen testnøkkel. Ekte lommebøker og saldoer er ikke berørt.");
+      "Duplikat blokkert ved replay: " + (!replay.alerts.length ? "JA" : "NEI") +
+      "\n\nSamme analysefunksjon som live-skanneren. Kun isolerte testnøkler og simulerte RPC-data.");
   }
 
   if (command === "/addwallet") {
@@ -753,6 +776,33 @@ async function initializeSolTokenCursors(wallet, env) {
   }
 }
 
+async function analyzeSolanaTokenBatch({ wallet, token, signatures, cursor, notificationsEnabled, getTransaction, isDuplicate }) {
+  const unseen = [];
+  for (const item of signatures) {
+    if (cursor && cursor !== "NONE" && item.signature === cursor) break;
+    unseen.push(item);
+  }
+
+  const alerts = [];
+  for (const item of unseen.reverse()) {
+    if (item.err) continue;
+    const tx = await getTransaction(item.signature);
+    if (!tx?.meta) continue;
+    const before = sumOwnedMint(tx.meta.preTokenBalances, wallet.address, token.mint);
+    const after = sumOwnedMint(tx.meta.postTokenBalances, wallet.address, token.mint);
+    const deltaRaw = after - before;
+    if (notificationsEnabled && deltaRaw !== 0n && !(await isDuplicate(item.signature))) {
+      alerts.push({ signature: item.signature, deltaRaw });
+    }
+  }
+
+  return {
+    alerts,
+    unseenCount: unseen.length,
+    nextCursor: signatures.length ? signatures[0].signature : cursor
+  };
+}
+
 async function scanSolTokenTransactions(env) {
   const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
   for (const wallet of wallets) {
@@ -771,33 +821,26 @@ async function scanSolTokenTransactions(env) {
           if (cursor === null && signatures.length === 0) {
             await env.CRYPTO_TRACKER_KV.put(cursorKey, "NONE");
           }
-          const unseen = [];
-          for (const item of signatures) {
-            if (cursor && cursor !== "NONE" && item.signature === cursor) break;
-            unseen.push(item);
-          }
-          for (const item of unseen.reverse()) {
-            if (item.err) continue;
-            const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
-            const tx = await rpcCall(rpc, "getTransaction", [item.signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]);
-            if (tx?.meta) {
-              const before = sumOwnedMint(tx.meta.preTokenBalances, wallet.address, token.mint);
-              const after = sumOwnedMint(tx.meta.postTokenBalances, wallet.address, token.mint);
-              const deltaRaw = after - before;
-              const dedupeKey = "soltok-tx:" + wallet.id + ":" + item.signature;
-              const notificationsEnabled = (await env.CRYPTO_TRACKER_KV.get("notifications:" + env.TELEGRAM_USER_ID)) !== "off";
-              if (notificationsEnabled && deltaRaw !== 0n && !(await env.CRYPTO_TRACKER_KV.get(dedupeKey))) {
-                const delta = Number(deltaRaw) / (10 ** token.decimals);
-                const direction = delta > 0 ? "INCOMING " : "OUTGOING ";
-                await sendTelegram(env, env.TELEGRAM_USER_ID,
-                  (delta > 0 ? "↗  INCOMING " : "↘  OUTGOING ") + symbol +
-                  "\n\nWallet\n" + wallet.label +
-                  "\n\nAmount\n" + (delta > 0 ? "+" : "") + formatAmount(delta) + " " + symbol +
-                  "\n\nNetwork\nSolana" +
-                  "\n\nView transaction\nhttps://solscan.io/tx/" + item.signature);
-                await env.CRYPTO_TRACKER_KV.put(dedupeKey, "1");
-              }
-            }
+          const notificationsEnabled = (await env.CRYPTO_TRACKER_KV.get("notifications:" + env.TELEGRAM_USER_ID)) !== "off";
+          const rpc = env.SOL_RPC_URL || "https://solana-rpc.publicnode.com";
+          const analysis = await analyzeSolanaTokenBatch({
+            wallet,
+            token,
+            signatures,
+            cursor,
+            notificationsEnabled,
+            getTransaction: signature => rpcCall(rpc, "getTransaction", [signature, { encoding: "jsonParsed", commitment: "confirmed", maxSupportedTransactionVersion: 0 }]),
+            isDuplicate: async signature => !!(await env.CRYPTO_TRACKER_KV.get("soltok-tx:" + wallet.id + ":" + signature))
+          });
+          for (const alert of analysis.alerts) {
+            const delta = Number(alert.deltaRaw) / (10 ** token.decimals);
+            await sendTelegram(env, env.TELEGRAM_USER_ID,
+              (delta > 0 ? "↗  INCOMING " : "↘  OUTGOING ") + symbol +
+              "\n\nWallet\n" + wallet.label +
+              "\n\nAmount\n" + (delta > 0 ? "+" : "") + formatAmount(delta) + " " + symbol +
+              "\n\nNetwork\nSolana" +
+              "\n\nView transaction\nhttps://solscan.io/tx/" + alert.signature);
+            await env.CRYPTO_TRACKER_KV.put("soltok-tx:" + wallet.id + ":" + alert.signature, "1");
           }
           if (signatures.length && signatures[0].signature !== cursor) {
             await env.CRYPTO_TRACKER_KV.put(cursorKey, signatures[0].signature);
