@@ -96,6 +96,30 @@ export default {
       }
     }
 
+    if (url.pathname === "/api/monitoring" && request.method === "POST") {
+      try {
+        const { initData } = await request.json();
+        const user = await validateTelegramInitData(initData, env);
+        if (!user) return Response.json({ error: "Unauthorized" }, { status: 401 });
+        const raw = await env.CRYPTO_TRACKER_KV.get("monitoring:last-run");
+        let lastRun = null;
+        try { lastRun = raw ? JSON.parse(raw) : null; } catch {}
+        const wallets = (await getWallets(env)).filter(w => w.chain === "sol");
+        return Response.json({
+          ok: true,
+          status: lastRun ? "scheduled" : "waiting",
+          lastRun: lastRun?.timestamp || null,
+          durationMs: lastRun?.durationMs ?? null,
+          walletCount: wallets.length,
+          cronInterval: "1 minute",
+          assets: ["SOL", "USDT", "USDC"]
+        });
+      } catch (error) {
+        console.error("Mini App monitoring status error", error?.message || error);
+        return Response.json({ error: "Unable to load monitoring status" }, { status: 500 });
+      }
+    }
+
     if (url.pathname === "/api/manage" && request.method === "POST") {
       try {
         const { initData, action, address, label, category, walletId, enabled } = await request.json();
@@ -284,6 +308,16 @@ export default {
         }
       });
       console.log("[CRON] Solana monitoring finished", runId, "durationMs", Date.now() - startedAt);
+      const statusKey = "monitoring:last-run";
+      const previousStatus = await env.CRYPTO_TRACKER_KV.get(statusKey);
+      const previousTime = previousStatus ? Number(JSON.parse(previousStatus).timestamp || 0) : 0;
+      if (Date.now() - previousTime >= 5 * 60 * 1000) {
+        await env.CRYPTO_TRACKER_KV.put(statusKey, JSON.stringify({
+          timestamp: new Date().toISOString(),
+          durationMs: Date.now() - startedAt,
+          outcome: results.every(result => result.status === "fulfilled") ? "ok" : "partial"
+        }));
+      }
     })());
   },
 };
@@ -302,6 +336,11 @@ h1{font-size:12px;color:var(--muted);letter-spacing:1.4px;font-weight:700;margin
 </style></head><body>
 <header><div class="logo">◈</div><div><div class="brand">LoanScamTracker</div><div class="sub">SMART WALLET MONITORING</div></div><div class="status">● LIVE</div></header>
 <section id="dashboard" class="page active">
+<div class="card" id="monitoringCard" style="padding:15px 16px;margin-bottom:15px">
+<div class="sectionhead" style="margin:0 0 10px"><h2>MONITORING STATUS</h2><span class="hint" id="monitoringState">Checking…</span></div>
+<div class="walletbalances" style="margin-top:0"><span>WATCHLIST<b id="monitoringWallets">—</b></span><span>SCAN INTERVAL<b>1 minute</b></span><span>NETWORK<b>Solana</b></span></div>
+<div class="muted" id="monitoringLastRun" style="margin-top:10px">Checking last scheduled run…</div>
+</div>
 <div class="hero"><h1>PORTFOLIO VALUE</h1><div class="big" id="portfolioUsd">Loading…</div><div class="hint" id="portfolioHint">Balances updating securely</div><div class="muted" id="portfolioNative" style="margin-top:9px">—</div></div>
 <h1>ASSETS</h1><div class="assets">
 <div class="asset"><div class="coin sol">S</div><div><div class="coinname">Solana</div><div class="ticker">SOL</div></div><div class="amount" id="sol">—</div></div>
@@ -349,6 +388,17 @@ async function loadDashboard(){
  try{
   if(!initData)throw new Error("Telegram did not provide login data. Close this window and open the app using the bot menu button.");
   const data=await api("/api/dashboard");currentWallets=data.wallets||[];
+  try {
+   const monitoring=await api("/api/monitoring");
+   document.getElementById("monitoringState").textContent=monitoring.lastRun?"● SCHEDULED":"● WAITING";
+   document.getElementById("monitoringWallets").textContent=String(monitoring.walletCount);
+   document.getElementById("monitoringLastRun").textContent=monitoring.lastRun
+    ?"Last recorded run: "+new Date(monitoring.lastRun).toLocaleString()+" · "+(monitoring.durationMs/1000).toFixed(1)+"s"
+    :"No scheduled run has been recorded yet.";
+  } catch (monitorError) {
+   document.getElementById("monitoringState").textContent="Unavailable";
+   document.getElementById("monitoringLastRun").textContent="Monitoring status could not be loaded.";
+  }
   const sum=k=>currentWallets.reduce((s,w)=>s+Number(w[k]||0),0),sol=sum("sol"),usdt=sum("usdt"),usdc=sum("usdc");
   document.getElementById("sol").textContent=fmt(sol)+" SOL";document.getElementById("usdt").textContent=fmt(usdt)+" USDT";document.getElementById("usdc").textContent=fmt(usdc)+" USDC";
   document.getElementById("portfolioNative").textContent=fmt(sol)+" SOL · "+fmt(usdt)+" USDT · "+fmt(usdc)+" USDC";
