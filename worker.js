@@ -464,12 +464,16 @@ async function recordPortfolioSnapshot(env) {
   const market = await getMarketPrices(env);
   if (!market.prices) return;
   let sol = 0, usdt = 0, usdc = 0;
+  const walletBreakdown = [];
   for (const wallet of wallets) {
     const [native, tokens] = await Promise.all([getNativeBalance(wallet, env), getSolTokenBalances(wallet.address, env)]);
-    sol += Number(native || 0); usdt += Number(tokens.USDT.amount || 0); usdc += Number(tokens.USDC.amount || 0);
+    const walletSol = Number(native || 0), walletUsdt = Number(tokens.USDT.amount || 0), walletUsdc = Number(tokens.USDC.amount || 0);
+    const walletUsd = walletSol * market.prices.sol + walletUsdt * market.prices.usdt + walletUsdc * market.prices.usdc;
+    sol += walletSol; usdt += walletUsdt; usdc += walletUsdc;
+    walletBreakdown.push({ id: wallet.id, label: wallet.label || wallet.id, address: wallet.address, sol: walletSol, usdt: walletUsdt, usdc: walletUsdc, totalUsd: walletUsd });
   }
   const totalUsd = sol * market.prices.sol + usdt * market.prices.usdt + usdc * market.prices.usdc;
-  await env.CRYPTO_TRACKER_KV.put(key, JSON.stringify({ date: day, timestamp: Date.now(), totalUsd, sol, usdt, usdc, walletCount: wallets.length, prices: market.prices }), { expirationTtl: 7776000 });
+  await env.CRYPTO_TRACKER_KV.put(key, JSON.stringify({ date: day, timestamp: Date.now(), totalUsd, sol, usdt, usdc, walletCount: wallets.length, wallets: walletBreakdown, prices: market.prices }), { expirationTtl: 7776000 });
 }
 
 const MINI_APP_HTML = `<!doctype html>
@@ -504,6 +508,7 @@ h1{font-size:12px;color:var(--muted);letter-spacing:1.4px;font-weight:700;margin
 <div class="sectionhead"><div><h2>PORTFOLIO ANALYTICS</h2><div class="muted">Daily snapshots · 90-day history</div></div><button class="btn" data-refresh="analytics">↻ Refresh</button></div>
 <div class="wallet-summary"><div><span>LATEST VALUE</span><b id="analyticsLatest">—</b></div><div><span>CHANGE</span><b id="analyticsChange">—</b></div><div><span>DATA POINTS</span><b id="analyticsCount">0</b></div></div>
 <div class="card"><div class="sectionhead" style="margin-top:4px"><h2>VALUE HISTORY</h2></div><div id="analyticsChart" class="loading">Loading portfolio history…</div><div id="analyticsNote" class="muted" style="margin-top:10px">A daily snapshot is recorded automatically.</div></div>
+<div class="sectionhead"><h2>WALLET COMPARISON</h2></div><div id="walletComparison" class="loading">Loading wallet comparison…</div>
 <div class="sectionhead"><h2>DAILY BREAKDOWN</h2></div><div id="analyticsHistory" class="loading">Loading history…</div>
 </section>
 <section id="wallets" class="page">
@@ -681,21 +686,25 @@ window.counterpartyLabels={};
 async function loadCounterpartyLabels(){try{const data=await api("/api/counterparty-labels");window.counterpartyLabels=data.labels||{};}catch(error){console.warn("Counterparty labels unavailable",error);}}
 loadCounterpartyLabels();
 async function loadAnalytics(){
- const chart=document.getElementById("analyticsChart"),list=document.getElementById("analyticsHistory");
- if(!chart||!list)return;
- chart.textContent="Loading portfolio history…";list.textContent="Loading history…";
+ const chart=document.getElementById("analyticsChart"),list=document.getElementById("analyticsHistory"),comparison=document.getElementById("walletComparison");
+ if(!chart||!list||!comparison)return;
+ chart.textContent="Loading portfolio history…";list.textContent="Loading history…";comparison.textContent="Loading wallet comparison…";
  try{
   const data=await api("/api/analytics"),items=data.history||[];
   document.getElementById("analyticsCount").textContent=String(items.length);
   document.getElementById("analyticsLatest").textContent=data.latestValue===null?"—":"$"+Number(data.latestValue).toLocaleString("en-US",{maximumFractionDigits:2});
   const change=document.getElementById("analyticsChange");
   change.textContent=data.changeUsd===null?"—":(data.changeUsd>=0?"+":"−")+"$"+Math.abs(data.changeUsd).toLocaleString("en-US",{maximumFractionDigits:2})+(data.changePercent===null?"":" ("+(data.changePercent>=0?"+":"")+data.changePercent.toFixed(2)+"%)");
-  if(!items.length){chart.innerHTML='<div class="empty">No snapshots yet. The first snapshot is recorded by the next scheduled scan.</div>';list.innerHTML="";document.getElementById("analyticsNote").textContent="History begins with the first successful daily snapshot.";return;}
+  if(!items.length){chart.innerHTML='<div class="empty">No snapshots yet. The first snapshot is recorded by the next scheduled scan.</div>';list.innerHTML="";comparison.innerHTML='<div class="empty">Wallet comparison will appear after the next daily snapshot.</div>';document.getElementById("analyticsNote").textContent="History begins with the first successful daily snapshot.";return;}
   const recent=items.slice(-30),values=recent.map(x=>Number(x.totalUsd)||0),max=Math.max(...values,1);
   chart.innerHTML='<div style="height:150px;display:flex;align-items:flex-end;gap:4px;border-bottom:1px solid #26364d;padding:8px 0">'+recent.map(x=>'<div title="'+esc(x.date)+' · $'+Number(x.totalUsd).toFixed(2)+'" style="flex:1;min-width:3px;height:'+Math.max(3,(Number(x.totalUsd)/max)*135)+'px;background:#60a5fa;border-radius:4px 4px 0 0"></div>').join("")+'</div><div class="muted" style="display:flex;justify-content:space-between;margin-top:7px"><span>'+esc(recent[0].date)+'</span><span>'+esc(recent[recent.length-1].date)+'</span></div>';
+  const latestWallets=items[items.length-1].wallets||[];
+  const ranked=latestWallets.slice().sort((a,b)=>Number(b.totalUsd||0)-Number(a.totalUsd||0));
+  const total=ranked.reduce((sum,w)=>sum+Number(w.totalUsd||0),0);
+  comparison.innerHTML=ranked.length?ranked.map((w,i)=>{const share=total>0?Number(w.totalUsd||0)/total*100:0;return '<div class="wallet" style="margin:8px 0"><div class="walletrow"><div class="walletname">'+(i+1)+'. '+esc(w.label)+'</div><b>$'+Number(w.totalUsd||0).toLocaleString("en-US",{maximumFractionDigits:2})+'</b></div><div class="muted" style="margin-top:7px">'+fmt(w.sol)+' SOL · '+fmt(w.usdt)+' USDT · '+fmt(w.usdc)+' USDC</div><div style="height:7px;background:#26364d;border-radius:8px;margin-top:10px;overflow:hidden"><div style="height:7px;width:'+share.toFixed(2)+'%;background:#60a5fa;border-radius:8px"></div></div><div class="muted" style="margin-top:5px">'+share.toFixed(1)+'% of portfolio · '+esc(w.address||"")+'</div></div>';}).join(""):'<div class="empty">This snapshot predates wallet-level breakdown. The next daily snapshot will populate this section.</div>';
   list.innerHTML=items.slice().reverse().map(x=>'<div class="tx"><div class="txmain"><div class="txname">'+esc(x.date)+'</div><div class="txmeta">'+Number(x.walletCount||0)+' wallets · '+fmt(x.sol)+' SOL · '+fmt(x.usdt)+' USDT · '+fmt(x.usdc)+' USDC</div></div><div class="txamount">$'+Number(x.totalUsd).toLocaleString("en-US",{maximumFractionDigits:2})+'</div></div>').join("");
   document.getElementById("analyticsNote").textContent="Daily snapshots are retained for up to 90 days. Values use prices recorded at snapshot time.";
- }catch(e){chart.innerHTML='<div class="error">'+esc(e.message||"Unable to load analytics.")+'</div>';list.innerHTML="";}
+ }catch(e){chart.innerHTML='<div class="error">'+esc(e.message||"Unable to load analytics.")+'</div>';list.innerHTML="";comparison.innerHTML="";}
 }
 document.querySelectorAll("nav button").forEach(button=>button.addEventListener("click",()=>{document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===button));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===button.dataset.page));if(button.dataset.page==="activity")loadActivity();if(button.dataset.page==="analytics")loadAnalytics();if(button.dataset.page==="wallets")loadDashboard();}));
 document.addEventListener("click",event=>{const copy=event.target.closest("[data-copy]");if(copy){const address=copy.dataset.copy;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(address).then(()=>{copy.textContent="Copied";setTimeout(()=>copy.textContent="Copy address",1400);}).catch(()=>window.prompt("Copy wallet address",address));}else{window.prompt("Copy wallet address",address);}return;}const remove=event.target.closest("[data-remove]");if(remove){removeWallet(remove.dataset.remove);return;}const wallet=event.target.closest("[data-wallet]");if(wallet){openWalletDetails(wallet.dataset.wallet);return;}const profileButton=event.target.closest("[data-profile-address]");if(profileButton){openCounterpartyProfile(profileButton.dataset.profileAddress);return;}const closeProfile=event.target.closest("[data-close-profile]");if(closeProfile){const p=document.getElementById("counterpartyProfile");if(p)p.style.display="none";return;}const identifyButton=event.target.closest("[data-identify-address]");if(identifyButton){const address=identifyButton.dataset.identifyAddress;identifyButton.disabled=true;identifyButton.textContent="Checking…";api("/api/counterparty-labels",{action:"identify",address}).then(result=>{if(result.label){window.counterpartyLabels[address]=result.label;window.alert("Identified: "+result.label.label+" ("+result.label.category+")");}else{window.alert("No verified public label found for this address.");}renderActivity();}).catch(e=>window.alert(e.message)).finally(()=>{identifyButton.disabled=false;identifyButton.textContent="Identify";});return;}const labelButton=event.target.closest("[data-label-address]");if(labelButton){const address=labelButton.dataset.labelAddress;const current=window.counterpartyLabels[address]||{};const label=window.prompt("Name this counterparty",current.label||"");if(label&&label.trim()){const category=window.prompt("Category: exchange, casino, defi, payment, personal or other",current.category||"other")||"other";api("/api/counterparty-labels",{action:"save",address,label:label.trim(),category}).then(()=>loadCounterpartyLabels().then(renderActivity)).catch(e=>window.alert(e.message));}return;}const refresh=event.target.closest("[data-refresh]");if(refresh){if(refresh.dataset.refresh==="analytics")loadAnalytics();else if(refresh.dataset.refresh==="activity")loadActivity();else if(refresh.dataset.refresh==="recent")loadRecentAlerts(true);else loadDashboard();}});
