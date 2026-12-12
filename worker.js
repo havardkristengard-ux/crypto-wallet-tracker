@@ -125,7 +125,7 @@ export default {
         const { initData } = await request.json();
         const user = await validateTelegramInitData(initData, env);
         if (!user) return Response.json({ error: "Unauthorized" }, { status: 401 });
-        const listing = await env.CRYPTO_TRACKER_KV.list({ prefix: "activity-alert:", limit: 100 });
+        const listing = await env.CRYPTO_TRACKER_KV.list({ prefix: "activity-alert:", limit: 1000 });
         const alerts = [];
         for (const key of listing.keys) {
           const raw = await env.CRYPTO_TRACKER_KV.get(key.name);
