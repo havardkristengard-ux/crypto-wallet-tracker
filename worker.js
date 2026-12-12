@@ -666,7 +666,7 @@ async function saveSmartAlertRule(){
 document.getElementById("saveSmartAlert").addEventListener("click",saveSmartAlertRule);
 
 window.addEventListener("error",event=>{const el=document.getElementById("dashboardWallets");if(el)el.innerHTML='<div class="error">App error: '+esc(event.message)+'</div>';});
-loadDashboard();loadNotificationSetting();loadSmartAlertRule();setInterval(loadDashboard,60000);
+loadDashboard().then(loadSmartAlertRule);loadNotificationSetting();setInterval(loadDashboard,60000);
 </script></body></html>`; 
 
 async function handleTelegramUpdate(update, env) {
