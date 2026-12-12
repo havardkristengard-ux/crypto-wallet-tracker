@@ -228,6 +228,33 @@ export default {
       }
     }
 
+    if (url.pathname === "/api/counterparty-labels" && request.method === "POST") {
+      try {
+        const { initData, action, address, label, category } = await request.json();
+        const user = await validateTelegramInitData(initData, env);
+        if (!user) return Response.json({ error: "Unauthorized" }, { status: 401 });
+        if (action === "save") {
+          if (typeof address !== "string" || address.length < 20 || address.length > 64) return Response.json({ error: "Invalid Solana address" }, { status: 400 });
+          const cleanLabel = String(label || "").trim().slice(0, 48);
+          const allowed = ["unknown","exchange","casino","defi","payment","personal","other"];
+          const cleanCategory = allowed.includes(category) ? category : "other";
+          if (!cleanLabel) return Response.json({ error: "Enter a label" }, { status: 400 });
+          await env.CRYPTO_TRACKER_KV.put("counterparty-label:" + address, JSON.stringify({ label: cleanLabel, category: cleanCategory, updatedAt: new Date().toISOString() }));
+          return Response.json({ ok: true });
+        }
+        const listing = await env.CRYPTO_TRACKER_KV.list({ prefix: "counterparty-label:", limit: 500 });
+        const labels = {};
+        for (const key of listing.keys) {
+          const raw = await env.CRYPTO_TRACKER_KV.get(key.name);
+          if (raw) { try { labels[key.name.slice("counterparty-label:".length)] = JSON.parse(raw); } catch {} }
+        }
+        return Response.json({ ok: true, labels });
+      } catch (error) {
+        console.error("Counterparty labels error", error?.message || error);
+        return Response.json({ error: "Unable to load counterparty labels" }, { status: 500 });
+      }
+    }
+
     if (url.pathname === "/api/activity" && request.method === "POST") {
       try {
         const { initData, walletId } = await request.json();
@@ -285,7 +312,23 @@ export default {
                 if (change !== 0) { delta = change; symbol = tokenSymbol; break; }
               }
               if (delta === 0) return null;
-              return { wallet: wallet.label, walletId: wallet.id, signature: item.signature, timestamp: item.blockTime || null, amount: Math.abs(delta), symbol, direction: delta > 0 ? "incoming" : "outgoing", url: "https://solscan.io/tx/" + item.signature };
+              const accountKeys = keys.map(k => typeof k === "string" ? k : k.pubkey);
+              const trackedDelta = delta;
+              let counterparty = null;
+              if (symbol === "SOL") {
+                const movements = accountKeys.map((address, index) => ({ address, delta: ((tx.meta.postBalances?.[index] || 0) - (tx.meta.preBalances?.[index] || 0)) / 1e9 }))
+                  .filter(x => x.address !== wallet.address && x.delta * trackedDelta < 0)
+                  .sort((a,b) => Math.abs(b.delta)-Math.abs(a.delta));
+                if (movements[0]) counterparty = movements[0].address;
+              } else {
+                const mint = SOL_TOKENS[symbol].mint;
+                const owners = new Map();
+                for (const entry of tx.meta.preTokenBalances || []) if (entry.mint === mint && entry.owner) owners.set(entry.owner, (owners.get(entry.owner)||0)-Number(entry.uiTokenAmount?.uiAmountString || 0));
+                for (const entry of tx.meta.postTokenBalances || []) if (entry.mint === mint && entry.owner) owners.set(entry.owner, (owners.get(entry.owner)||0)+Number(entry.uiTokenAmount?.uiAmountString || 0));
+                const matches = [...owners].filter(([owner, change]) => owner !== wallet.address && change * trackedDelta < 0).sort((a,b)=>Math.abs(b[1])-Math.abs(a[1]));
+                if (matches[0]) counterparty = matches[0][0];
+              }
+              return { wallet: wallet.label, walletId: wallet.id, signature: item.signature, timestamp: item.blockTime || null, amount: Math.abs(delta), symbol, direction: delta > 0 ? "incoming" : "outgoing", counterparty, url: "https://solscan.io/tx/" + item.signature };
             } catch (error) {
               console.warn("Activity transaction lookup failed", item.signature, error?.message || error);
               return null;
@@ -395,6 +438,8 @@ h1{font-size:12px;color:var(--muted);letter-spacing:1.4px;font-weight:700;margin
 <div><span>OUTGOING</span><b id="activityOutgoing">—</b></div>
 </div>
 <div id="activityNet" class="muted" style="margin:0 2px 12px">Net flow by asset</div>
+<div class="sectionhead" style="margin-top:18px"><h2>TOP COUNTERPARTIES</h2><span class="hint">BY ACTIVITY</span></div>
+<div id="counterpartyList" class="loading">Analyzing counterparties…</div>
 <div id="activityList" class="loading">Loading transactions…</div></section>
 <section id="alerts" class="page"><h1>ALERT PREFERENCES</h1><div class="card"><div class="settingrow"><div><div class="walletname">Transaction notifications</div><div class="muted">Receive incoming and outgoing transfer alerts in Telegram.</div></div><input id="notifyToggle" class="toggle" type="checkbox" checked></div><div class="muted" id="notifyStatus">Notifications are enabled.</div></div></section>
 <section id="settings" class="page"><h1>SETTINGS</h1><div class="card"><div class="settingrow"><div><div class="walletname">Network</div><div class="muted">Solana Mainnet</div></div><span class="hint">ACTIVE</span></div><div class="settingrow"><div><div class="walletname">Monitored assets</div><div class="muted">SOL · USDT · USDC</div></div></div><div class="settingrow"><div><div class="walletname">Refresh interval</div><div class="muted">60 seconds</div></div></div><div class="settingrow"><div><div class="walletname">Security</div><div class="muted">Telegram account verification</div></div><span class="hint">ON</span></div></div></section>
@@ -485,6 +530,12 @@ function renderActivity(){
   const outTotal=outgoing.filter(t=>t.symbol===symbol).reduce((sum,t)=>sum+Number(t.amount||0),0);
   return symbol+" "+(inTotal-outTotal>=0?"+":"")+fmt(inTotal-outTotal);
  }).join(" · ");
+ const counterpartyTotals=new Map();
+ filtered.forEach(t=>{if(!t.counterparty)return;const item=counterpartyTotals.get(t.counterparty)||{address:t.counterparty,count:0,incoming:0,outgoing:0,assets:{}};item.count++;item[t.direction]+=Number(t.amount||0);item.assets[t.symbol]=(item.assets[t.symbol]||0)+Number(t.amount||0);counterpartyTotals.set(t.counterparty,item);});
+ const topCounterparties=[...counterpartyTotals.values()].sort((a,b)=>b.count-a.count).slice(0,10);
+ const cpLabels=window.counterpartyLabels||{};
+ const cpEl=document.getElementById("counterpartyList");
+ if(cpEl)cpEl.innerHTML=topCounterparties.map(cp=>{const saved=cpLabels[cp.address]||{};return '<div class="wallet" style="margin:8px 0"><div class="walletrow"><div><b>'+esc(saved.label||cp.address.slice(0,8)+"…"+cp.address.slice(-5))+'</b><div class="muted">'+esc(saved.category||"unclassified")+' · '+cp.count+' transfers</div></div><button class="btn" data-label-address="'+esc(cp.address)+'">Label</button></div><div class="address">'+esc(cp.address)+'</div><div class="muted">Received '+fmt(cp.incoming)+' · Sent '+fmt(cp.outgoing)+' · '+Object.entries(cp.assets).map(([k,v])=>k+" "+fmt(v)).join(" · ")+'</div></div>';}).join("")||'<div class="empty">No counterparty details found in the loaded transactions.</div>';
  const groups={};
  filtered.forEach(t=>{const date=t.timestamp?new Date(t.timestamp*1000).toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"}):"Unknown date";(groups[date]||(groups[date]=[])).push(t);});
  const html=Object.entries(groups).map(([date,items])=>'<div class="activity-group"><div class="activity-date">'+esc(date)+'</div><div class="activity-list">'+items.map(t=>'<a class="activity-row" href="'+esc(t.url||"#")+'" target="_blank" rel="noopener"><div class="activity-icon '+(t.direction==="outgoing"?"out":"in")+'">'+(t.direction==="outgoing"?"↗":"↙")+'</div><div class="activity-main"><div class="activity-wallet">'+esc(t.wallet)+' · '+esc(t.symbol)+'</div><div class="activity-meta">'+(t.timestamp?new Date(t.timestamp*1000).toLocaleTimeString("en-US",{hour:"2-digit",minute:"2-digit"}):"Time unavailable")+' · '+(t.direction==="incoming"?"Deposit":"Withdrawal")+' · '+esc((t.signature||"").slice(0,10))+'… · Solscan ↗</div></div><div class="activity-value '+(t.direction==="outgoing"?"out":"in")+'">'+(t.direction==="incoming"?"+":"−")+fmt(t.amount)+' '+esc(t.symbol)+'</div></a>').join("")+'</div></div>').join("");
@@ -506,8 +557,11 @@ async function openWalletDetails(id){const w=currentWallets.find(x=>x.id===id);i
 async function saveNotifications(){const toggle=document.getElementById("notifyToggle"),enabled=toggle.checked;try{await api("/api/manage",{action:"notifications",enabled:enabled});document.getElementById("notifyStatus").textContent=enabled?"Notifications are enabled.":"Notifications are paused.";}catch(e){document.getElementById("notifyStatus").textContent=e.message;toggle.checked=!enabled;}}
 async function loadNotificationSetting(){try{const d=await api("/api/dashboard"),enabled=d.notificationsEnabled!==false;document.getElementById("notifyToggle").checked=enabled;document.getElementById("notifyStatus").textContent=enabled?"Notifications are enabled.":"Notifications are paused.";}catch(_){}}
 ["activitySearch","activityWallet","activityDirection","activityAsset","activityPeriod"].forEach(id=>{const el=document.getElementById(id);el.addEventListener(id==="activitySearch"?"input":"change",renderActivity);});
+window.counterpartyLabels={};
+async function loadCounterpartyLabels(){try{const data=await api("/api/counterparty-labels");window.counterpartyLabels=data.labels||{};}catch(error){console.warn("Counterparty labels unavailable",error);}}
+loadCounterpartyLabels();
 document.querySelectorAll("nav button").forEach(button=>button.addEventListener("click",()=>{document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===button));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===button.dataset.page));if(button.dataset.page==="activity")loadActivity();if(button.dataset.page==="wallets")loadDashboard();}));
-document.addEventListener("click",event=>{const copy=event.target.closest("[data-copy]");if(copy){const address=copy.dataset.copy;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(address).then(()=>{copy.textContent="Copied";setTimeout(()=>copy.textContent="Copy address",1400);}).catch(()=>window.prompt("Copy wallet address",address));}else{window.prompt("Copy wallet address",address);}return;}const remove=event.target.closest("[data-remove]");if(remove){removeWallet(remove.dataset.remove);return;}const wallet=event.target.closest("[data-wallet]");if(wallet){openWalletDetails(wallet.dataset.wallet);return;}const refresh=event.target.closest("[data-refresh]");if(refresh){if(refresh.dataset.refresh==="activity")loadActivity();else if(refresh.dataset.refresh==="recent")loadRecentAlerts(true);else loadDashboard();}});
+document.addEventListener("click",event=>{const copy=event.target.closest("[data-copy]");if(copy){const address=copy.dataset.copy;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(address).then(()=>{copy.textContent="Copied";setTimeout(()=>copy.textContent="Copy address",1400);}).catch(()=>window.prompt("Copy wallet address",address));}else{window.prompt("Copy wallet address",address);}return;}const remove=event.target.closest("[data-remove]");if(remove){removeWallet(remove.dataset.remove);return;}const wallet=event.target.closest("[data-wallet]");if(wallet){openWalletDetails(wallet.dataset.wallet);return;}const labelButton=event.target.closest("[data-label-address]");if(labelButton){const address=labelButton.dataset.labelAddress;const current=window.counterpartyLabels[address]||{};const label=window.prompt("Name this counterparty",current.label||"");if(label&&label.trim()){const category=window.prompt("Category: exchange, casino, defi, payment, personal or other",current.category||"other")||"other";api("/api/counterparty-labels",{action:"save",address,label:label.trim(),category}).then(()=>loadCounterpartyLabels().then(renderActivity)).catch(e=>window.alert(e.message));}return;}const refresh=event.target.closest("[data-refresh]");if(refresh){if(refresh.dataset.refresh==="activity")loadActivity();else if(refresh.dataset.refresh==="recent")loadRecentAlerts(true);else loadDashboard();}});
 document.getElementById("backToWallets").addEventListener("click",()=>{document.querySelectorAll(".page").forEach(p=>p.classList.toggle("active",p.id==="wallets"));document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("active",b.dataset.page==="wallets"));});
 document.getElementById("refreshWalletActivity").addEventListener("click",()=>{const active=document.getElementById("walletDetailCard").querySelector("[data-wallet]");if(active)openWalletDetails(active.dataset.wallet);});
 document.getElementById("walletSearch").addEventListener("input",renderManagedWallets);
