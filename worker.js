@@ -240,11 +240,26 @@ export default {
             const saved = JSON.parse(existing);
             if (saved.manual) return Response.json({ ok: true, label: saved, source: "manual" });
           }
-          const found = await lookupOpenSolanaLabel(address, env);
-          if (!found) return Response.json({ ok: true, label: null, source: "not_found" });
-          const result = { label: found.label, category: found.category, tags: found.tags, source: found.source, sourceUrl: found.sourceUrl, manual: false };
-          await env.CRYPTO_TRACKER_KV.put("counterparty-label:" + address, JSON.stringify(result));
-          return Response.json({ ok: true, label: result, source: "public_verified_labels" });
+          let found = await lookupOpenSolanaLabel(address, env);
+          if (found) {
+            const result = { label: found.label, category: found.category, tags: found.tags, source: found.source, sourceUrl: found.sourceUrl, confidence: "high", manual: false };
+            await env.CRYPTO_TRACKER_KV.put("counterparty-label:" + address, JSON.stringify(result));
+            return Response.json({ ok: true, label: result, source: "open_verified_labels" });
+          }
+          if (env.SOLSCAN_API_KEY) {
+            try {
+              const metadata = await lookupSolscanWallet(address, env);
+              const labelText = metadata?.account_label || metadata?.account_domain || "";
+              const tags = normalizeSolscanTags(metadata?.account_tags);
+              if (labelText || tags.length) {
+                const inferred = inferWalletCategory(metadata);
+                const result = { label: labelText || tags[0], category: inferred, tags, source: "Solscan account metadata", sourceUrl: "https://solscan.io/account/" + address, confidence: "provider_metadata", manual: false };
+                await env.CRYPTO_TRACKER_KV.put("counterparty-label:" + address, JSON.stringify(result));
+                return Response.json({ ok: true, label: result, source: "solscan_metadata" });
+              }
+            } catch (error) { console.warn("Counterparty Solscan identification failed", error?.message || error); }
+          }
+          return Response.json({ ok: true, label: null, source: "not_found" });
         }
         if (action === "save") {
           if (typeof address !== "string" || address.length < 20 || address.length > 64) return Response.json({ error: "Invalid Solana address" }, { status: 400 });
@@ -350,7 +365,8 @@ export default {
           activity.push(...results.filter(Boolean));
         }
         activity.sort((a,b)=>(b.timestamp||0)-(a.timestamp||0));
-        return Response.json({ ok: true, activity, windowDays: 20, truncated: signatureMap.size > 120 });
+        const market = await getMarketPrices(env);
+        return Response.json({ ok: true, activity, marketPrices: market.prices || null, marketSource: market.source || null, windowDays: 20, truncated: signatureMap.size > 120 });
       } catch (error) {
         console.error("Mini App activity error", error?.message || error);
         return Response.json({ error: "Unable to load transactions: " + (error?.message || "RPC request failed") }, { status: 502 });
@@ -453,6 +469,7 @@ h1{font-size:12px;color:var(--muted);letter-spacing:1.4px;font-weight:700;margin
 <div id="activityNet" class="muted" style="margin:0 2px 12px">Net flow by asset</div>
 <div class="sectionhead" style="margin-top:18px"><h2>TOP COUNTERPARTIES</h2><span class="hint">BY ACTIVITY</span></div>
 <div id="counterpartyList" class="loading">Analyzing counterparties…</div>
+<div id="counterpartyProfile" class="card" style="display:none;margin:14px 0"></div>
 <div id="activityList" class="loading">Loading transactions…</div></section>
 <section id="alerts" class="page"><h1>ALERT PREFERENCES</h1><div class="card"><div class="settingrow"><div><div class="walletname">Transaction notifications</div><div class="muted">Receive incoming and outgoing transfer alerts in Telegram.</div></div><input id="notifyToggle" class="toggle" type="checkbox" checked></div><div class="muted" id="notifyStatus">Notifications are enabled.</div></div></section>
 <section id="settings" class="page"><h1>SETTINGS</h1><div class="card"><div class="settingrow"><div><div class="walletname">Network</div><div class="muted">Solana Mainnet</div></div><span class="hint">ACTIVE</span></div><div class="settingrow"><div><div class="walletname">Monitored assets</div><div class="muted">SOL · USDT · USDC</div></div></div><div class="settingrow"><div><div class="walletname">Refresh interval</div><div class="muted">60 seconds</div></div></div><div class="settingrow"><div><div class="walletname">Security</div><div class="muted">Telegram account verification</div></div><span class="hint">ON</span></div></div></section>
@@ -520,6 +537,24 @@ async function loadRecentAlerts(force=false){
 async function addWallet(){const address=document.getElementById("newAddress").value.trim(),label=document.getElementById("newLabel").value.trim(),category=document.getElementById("newCategory").value,msg=document.getElementById("addMessage");msg.textContent="Adding wallet…";try{const result=await api("/api/manage",{action:"add",address:address,label:label,category:category});document.getElementById("newAddress").value="";document.getElementById("newLabel").value="";document.getElementById("newCategory").value="unknown";msg.textContent=result.warnings&&result.warnings.length?"Wallet added. "+result.warnings.join(" "):"Wallet added and monitoring initialized.";await loadDashboard();}catch(e){msg.textContent=e.message;}}
 async function removeWallet(id){if(!window.confirm("Remove this wallet from tracking?"))return;try{await api("/api/manage",{action:"remove",walletId:id});await loadDashboard();}catch(e){window.alert(e.message);}}
 let allActivity=[];
+function openCounterpartyProfile(address){
+ const el=document.getElementById("counterpartyProfile");if(!el)return;
+ const label=(window.counterpartyLabels||{})[address]||{};
+ const rows=allActivity.filter(t=>t.counterparty===address).sort((a,b)=>(b.timestamp||0)-(a.timestamp||0));
+ const incoming=rows.filter(t=>t.direction==="incoming"),outgoing=rows.filter(t=>t.direction==="outgoing");
+ const totals={SOL:{in:0,out:0},USDT:{in:0,out:0},USDC:{in:0,out:0}};
+ rows.forEach(t=>{if(totals[t.symbol])totals[t.symbol][t.direction]+=Number(t.amount||0);});
+ const prices=window.activityMarketPrices||{};
+ const usd=(symbol,v)=>v*(Number(prices[symbol.toLowerCase()]||0));
+ const usdIn=Object.entries(totals).reduce((n,[k,v])=>n+usd(k,v.in),0);
+ const usdOut=Object.entries(totals).reduce((n,[k,v])=>n+usd(k,v.out),0);
+ const usdFmt=v=>"$"+Number(v).toLocaleString("en-US",{maximumFractionDigits:2});
+ const big=rows.filter(t=>usd(t.symbol,Number(t.amount||0))>=1000);
+ const source=label.manual?"Manually labelled":label.source||"No verified identity found";
+ el.style.display="block";
+ el.innerHTML='<div class="sectionhead"><h2>WALLET INTELLIGENCE</h2><button class="btn" data-close-profile>Close</button></div><h3>'+esc(label.label||"Unknown wallet")+'</h3><div class="muted">'+esc(label.category||"Unclassified")+' · '+esc(source)+'</div><div class="address">'+esc(address)+'</div><div class="wallet-summary"><div><span>TRANSFERS</span><b>'+rows.length+'</b></div><div><span>INCOMING USD</span><b>'+usdFmt(usdIn)+'</b></div><div><span>OUTGOING USD</span><b>'+usdFmt(usdOut)+'</b></div></div><div class="muted">Volume by asset · '+Object.entries(totals).map(([k,v])=>k+" in "+fmt(v.in)+" / out "+fmt(v.out)).join(" · ")+'</div><div class="muted" style="margin-top:8px">Large transfers ≥ $1,000: '+big.length+' · USD estimates use current cached market prices.</div><div class="sectionhead" style="margin-top:16px"><h2>TRANSACTION HISTORY</h2></div>'+activityMarkup(rows.map(t=>({...t,wallet:t.symbol+" · "+t.wallet})))+'<div class="muted" style="margin-top:8px">Profile totals only include transactions currently loaded in this 20-day activity window.</div>';
+ el.scrollIntoView({behavior:"smooth",block:"start"});
+}
 function renderActivity(){
  const query=document.getElementById("activitySearch").value.trim().toLowerCase();
  const walletId=document.getElementById("activityWallet").value;
@@ -548,7 +583,7 @@ function renderActivity(){
  const topCounterparties=[...counterpartyTotals.values()].sort((a,b)=>b.count-a.count).slice(0,10);
  const cpLabels=window.counterpartyLabels||{};
  const cpEl=document.getElementById("counterpartyList");
- if(cpEl)cpEl.innerHTML=topCounterparties.map(cp=>{const saved=cpLabels[cp.address]||{};return '<div class="wallet" style="margin:8px 0"><div class="walletrow"><div><b>'+esc(saved.label||cp.address.slice(0,8)+"…"+cp.address.slice(-5))+'</b><div class="muted">'+esc(saved.category||"unclassified")+' · '+cp.count+' transfers</div></div><button class="btn" data-identify-address="'+esc(cp.address)+'">Identify</button><button class="btn" data-label-address="'+esc(cp.address)+'">Label</button></div><div class="address">'+esc(cp.address)+'</div><div class="muted">Received '+fmt(cp.incoming)+' · Sent '+fmt(cp.outgoing)+' · '+Object.entries(cp.assets).map(([k,v])=>k+" "+fmt(v)).join(" · ")+'</div></div>';}).join("")||'<div class="empty">No counterparty details found in the loaded transactions.</div>';
+ if(cpEl)cpEl.innerHTML=topCounterparties.map(cp=>{const saved=cpLabels[cp.address]||{};return '<div class="wallet" style="margin:8px 0"><div class="walletrow"><div><b>'+esc(saved.label||cp.address.slice(0,8)+"…"+cp.address.slice(-5))+'</b><div class="muted">'+esc(saved.category||"unclassified")+' · '+cp.count+' transfers</div></div><button class="btn" data-profile-address="'+esc(cp.address)+'">Profile</button><button class="btn" data-identify-address="'+esc(cp.address)+'">Identify</button><button class="btn" data-label-address="'+esc(cp.address)+'">Label</button></div><div class="address">'+esc(cp.address)+'</div><div class="muted">Received '+fmt(cp.incoming)+' · Sent '+fmt(cp.outgoing)+' · '+Object.entries(cp.assets).map(([k,v])=>k+" "+fmt(v)).join(" · ")+'</div></div>';}).join("")||'<div class="empty">No counterparty details found in the loaded transactions.</div>';
  const groups={};
  filtered.forEach(t=>{const date=t.timestamp?new Date(t.timestamp*1000).toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"}):"Unknown date";(groups[date]||(groups[date]=[])).push(t);});
  const html=Object.entries(groups).map(([date,items])=>'<div class="activity-group"><div class="activity-date">'+esc(date)+'</div><div class="activity-list">'+items.map(t=>'<a class="activity-row" href="'+esc(t.url||"#")+'" target="_blank" rel="noopener"><div class="activity-icon '+(t.direction==="outgoing"?"out":"in")+'">'+(t.direction==="outgoing"?"↗":"↙")+'</div><div class="activity-main"><div class="activity-wallet">'+esc(t.wallet)+' · '+esc(t.symbol)+'</div><div class="activity-meta">'+(t.timestamp?new Date(t.timestamp*1000).toLocaleTimeString("en-US",{hour:"2-digit",minute:"2-digit"}):"Time unavailable")+' · '+(t.direction==="incoming"?"Deposit":"Withdrawal")+' · '+esc((t.signature||"").slice(0,10))+'… · Solscan ↗</div></div><div class="activity-value '+(t.direction==="outgoing"?"out":"in")+'">'+(t.direction==="incoming"?"+":"−")+fmt(t.amount)+' '+esc(t.symbol)+'</div></a>').join("")+'</div></div>').join("");
@@ -557,7 +592,7 @@ function renderActivity(){
 async function loadActivity(){
  const el=document.getElementById("activityList");el.textContent="Loading transactions…";
  try{
-  const d=await api("/api/activity");allActivity=d.activity||[];
+  const d=await api("/api/activity");allActivity=d.activity||[];window.activityMarketPrices=d.marketPrices||null;
   const select=document.getElementById("activityWallet"),previous=select.value||"all";
   select.innerHTML='<option value="all">All wallets</option>'+currentWallets.map(w=>'<option value="'+esc(w.id)+'">'+esc(w.label)+'</option>').join("");
   select.value=currentWallets.some(w=>w.id===previous)?previous:"all";
@@ -574,7 +609,7 @@ window.counterpartyLabels={};
 async function loadCounterpartyLabels(){try{const data=await api("/api/counterparty-labels");window.counterpartyLabels=data.labels||{};}catch(error){console.warn("Counterparty labels unavailable",error);}}
 loadCounterpartyLabels();
 document.querySelectorAll("nav button").forEach(button=>button.addEventListener("click",()=>{document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===button));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===button.dataset.page));if(button.dataset.page==="activity")loadActivity();if(button.dataset.page==="wallets")loadDashboard();}));
-document.addEventListener("click",event=>{const copy=event.target.closest("[data-copy]");if(copy){const address=copy.dataset.copy;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(address).then(()=>{copy.textContent="Copied";setTimeout(()=>copy.textContent="Copy address",1400);}).catch(()=>window.prompt("Copy wallet address",address));}else{window.prompt("Copy wallet address",address);}return;}const remove=event.target.closest("[data-remove]");if(remove){removeWallet(remove.dataset.remove);return;}const wallet=event.target.closest("[data-wallet]");if(wallet){openWalletDetails(wallet.dataset.wallet);return;}const identifyButton=event.target.closest("[data-identify-address]");if(identifyButton){const address=identifyButton.dataset.identifyAddress;identifyButton.disabled=true;identifyButton.textContent="Checking…";api("/api/counterparty-labels",{action:"identify",address}).then(result=>{if(result.label){window.counterpartyLabels[address]=result.label;window.alert("Identified: "+result.label.label+" ("+result.label.category+")");}else{window.alert("No verified public label found for this address.");}renderActivity();}).catch(e=>window.alert(e.message)).finally(()=>{identifyButton.disabled=false;identifyButton.textContent="Identify";});return;}const labelButton=event.target.closest("[data-label-address]");if(labelButton){const address=labelButton.dataset.labelAddress;const current=window.counterpartyLabels[address]||{};const label=window.prompt("Name this counterparty",current.label||"");if(label&&label.trim()){const category=window.prompt("Category: exchange, casino, defi, payment, personal or other",current.category||"other")||"other";api("/api/counterparty-labels",{action:"save",address,label:label.trim(),category}).then(()=>loadCounterpartyLabels().then(renderActivity)).catch(e=>window.alert(e.message));}return;}const refresh=event.target.closest("[data-refresh]");if(refresh){if(refresh.dataset.refresh==="activity")loadActivity();else if(refresh.dataset.refresh==="recent")loadRecentAlerts(true);else loadDashboard();}});
+document.addEventListener("click",event=>{const copy=event.target.closest("[data-copy]");if(copy){const address=copy.dataset.copy;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(address).then(()=>{copy.textContent="Copied";setTimeout(()=>copy.textContent="Copy address",1400);}).catch(()=>window.prompt("Copy wallet address",address));}else{window.prompt("Copy wallet address",address);}return;}const remove=event.target.closest("[data-remove]");if(remove){removeWallet(remove.dataset.remove);return;}const wallet=event.target.closest("[data-wallet]");if(wallet){openWalletDetails(wallet.dataset.wallet);return;}const profileButton=event.target.closest("[data-profile-address]");if(profileButton){openCounterpartyProfile(profileButton.dataset.profileAddress);return;}const closeProfile=event.target.closest("[data-close-profile]");if(closeProfile){const p=document.getElementById("counterpartyProfile");if(p)p.style.display="none";return;}const identifyButton=event.target.closest("[data-identify-address]");if(identifyButton){const address=identifyButton.dataset.identifyAddress;identifyButton.disabled=true;identifyButton.textContent="Checking…";api("/api/counterparty-labels",{action:"identify",address}).then(result=>{if(result.label){window.counterpartyLabels[address]=result.label;window.alert("Identified: "+result.label.label+" ("+result.label.category+")");}else{window.alert("No verified public label found for this address.");}renderActivity();}).catch(e=>window.alert(e.message)).finally(()=>{identifyButton.disabled=false;identifyButton.textContent="Identify";});return;}const labelButton=event.target.closest("[data-label-address]");if(labelButton){const address=labelButton.dataset.labelAddress;const current=window.counterpartyLabels[address]||{};const label=window.prompt("Name this counterparty",current.label||"");if(label&&label.trim()){const category=window.prompt("Category: exchange, casino, defi, payment, personal or other",current.category||"other")||"other";api("/api/counterparty-labels",{action:"save",address,label:label.trim(),category}).then(()=>loadCounterpartyLabels().then(renderActivity)).catch(e=>window.alert(e.message));}return;}const refresh=event.target.closest("[data-refresh]");if(refresh){if(refresh.dataset.refresh==="activity")loadActivity();else if(refresh.dataset.refresh==="recent")loadRecentAlerts(true);else loadDashboard();}});
 document.getElementById("backToWallets").addEventListener("click",()=>{document.querySelectorAll(".page").forEach(p=>p.classList.toggle("active",p.id==="wallets"));document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("active",b.dataset.page==="wallets"));});
 document.getElementById("refreshWalletActivity").addEventListener("click",()=>{const active=document.getElementById("walletDetailCard").querySelector("[data-wallet]");if(active)openWalletDetails(active.dataset.wallet);});
 document.getElementById("walletSearch").addEventListener("input",renderManagedWallets);
