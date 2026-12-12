@@ -368,7 +368,7 @@ h1{font-size:12px;color:var(--muted);letter-spacing:1.4px;font-weight:700;margin
 <div class="asset"><div class="coin usdc">$</div><div><div class="coinname">USD Coin</div><div class="ticker">USDC</div></div><div class="amount" id="usdc">—</div></div></div>
 <div class="sectionhead"><h2>YOUR WALLETS</h2><button class="btn" data-refresh="dashboard">↻ Refresh</button></div><div id="dashboardWallets" class="loading">Loading wallets…</div>
 <div class="sectionhead"><h2>RECENT TRANSACTIONS</h2><button class="btn" data-refresh="recent">↻ Refresh</button></div>
-<div id="recentAlerts" class="loading">Loading recent alerts…</div>
+<div id="recentAlerts" class="loading">Loading recent alerts…</div><div id="recentHistoryNote" class="muted" style="margin:8px 2px 18px">Last 20 days · Tap Refresh to load history.</div>
 </section>
 <section id="wallets" class="page">
 <div class="sectionhead"><div><h2>WALLET DIRECTORY</h2><div class="muted" id="walletCount">Loading tracked wallets…</div></div><button class="btn" data-refresh="wallets">↻ Refresh</button></div>
@@ -439,13 +439,18 @@ async function loadDashboard(){
   }
  }catch(e){const message=esc(e.message||"Unable to load wallet data.");dashboardEl.innerHTML='<div class="error">'+message+'</div>';managedEl.innerHTML='<div class="error">'+message+'</div>';document.getElementById("walletCount").textContent="Unable to load wallet directory";document.getElementById("portfolioUsd").textContent="Unavailable";document.getElementById("portfolioHint").textContent="Wallet service connection failed.";}
 }
-async function loadRecentAlerts(){
- const el=document.getElementById("recentAlerts");if(!el)return;
- el.textContent="Loading recent alerts…";
+let recentHistoryLoaded=false;
+async function loadRecentAlerts(force=false){
+ const el=document.getElementById("recentAlerts");if(!el||(!force&&recentHistoryLoaded))return;
+ el.textContent="Loading 20-day transaction history…";
  try{
-  const data=await api("/api/recent-alerts"),items=data.alerts||[];
-  el.innerHTML=items.map(t=>'<a class="tx" href="'+esc(t.url||"#")+'" target="_blank" rel="noopener"><div class="txicon '+(t.direction==="outgoing"?"out":"")+'">'+(t.direction==="outgoing"?"↗":"↙")+'</div><div class="txmain"><div class="txname">'+esc(t.wallet)+' · '+esc(t.symbol)+'</div><div class="txmeta">'+(t.timestamp?new Date(t.timestamp*1000).toLocaleString("en-US"):"Time unavailable")+' · '+(t.direction==="incoming"?"Incoming":"Outgoing")+'</div></div><div class="txamount '+(t.direction==="outgoing"?"out":"in")+'">'+(t.direction==="incoming"?"+":"−")+fmt(t.amount)+' '+esc(t.symbol)+'</div></a>').join("")||'<div class="empty">No new alerts yet. Transactions detected by the monitor will appear here.</div>';
- }catch(e){el.innerHTML='<div class="error">'+esc(e.message||"Unable to load recent alerts.")+'</div>';}
+  const data=await api("/api/activity"),items=(data.activity||[]).slice().sort((a,b)=>(b.timestamp||0)-(a.timestamp||0));
+  recentHistoryLoaded=true;
+  el.innerHTML=items.slice(0,8).map(t=>'<a class="tx" href="'+esc(t.url||"#")+'" target="_blank" rel="noopener"><div class="txicon '+(t.direction==="outgoing"?"out":"")+'">'+(t.direction==="outgoing"?"↗":"↙")+'</div><div class="txmain"><div class="txname">'+esc(t.wallet)+' · '+esc(t.symbol)+'</div><div class="txmeta">'+(t.timestamp?new Date(t.timestamp*1000).toLocaleString("en-US"):"Time unavailable")+' · '+(t.direction==="incoming"?"Incoming":"Outgoing")+'</div></div><div class="txamount '+(t.direction==="outgoing"?"out":"in")+'">'+(t.direction==="incoming"?"+":"−")+fmt(t.amount)+' '+esc(t.symbol)+'</div></a>').join("")||'<div class="empty">No supported SOL, USDT or USDC transfers found in the last 20 days.</div>';
+  const note=document.getElementById("recentHistoryNote");
+  if(note)note.textContent=(items.length?"Showing "+Math.min(items.length,8)+" of "+items.length+" detected transfers from the last 20 days. ":"")+"History refreshes when you tap Refresh.";
+  if(data.truncated&&note)note.textContent+="More transactions may be available.";
+ }catch(e){el.innerHTML='<div class="error">'+esc(e.message||"Unable to load transaction history.")+'</div>';recentHistoryLoaded=false;}
 }
 async function addWallet(){const address=document.getElementById("newAddress").value.trim(),label=document.getElementById("newLabel").value.trim(),category=document.getElementById("newCategory").value,msg=document.getElementById("addMessage");msg.textContent="Adding wallet…";try{const result=await api("/api/manage",{action:"add",address:address,label:label,category:category});document.getElementById("newAddress").value="";document.getElementById("newLabel").value="";document.getElementById("newCategory").value="unknown";msg.textContent=result.warnings&&result.warnings.length?"Wallet added. "+result.warnings.join(" "):"Wallet added and monitoring initialized.";await loadDashboard();}catch(e){msg.textContent=e.message;}}
 async function removeWallet(id){if(!window.confirm("Remove this wallet from tracking?"))return;try{await api("/api/manage",{action:"remove",walletId:id});await loadDashboard();}catch(e){window.alert(e.message);}}
@@ -483,7 +488,7 @@ async function saveNotifications(){const toggle=document.getElementById("notifyT
 async function loadNotificationSetting(){try{const d=await api("/api/dashboard"),enabled=d.notificationsEnabled!==false;document.getElementById("notifyToggle").checked=enabled;document.getElementById("notifyStatus").textContent=enabled?"Notifications are enabled.":"Notifications are paused.";}catch(_){}}
 ["activitySearch","activityWallet","activityDirection","activityAsset"].forEach(id=>{const el=document.getElementById(id);el.addEventListener(id==="activitySearch"?"input":"change",renderActivity);});
 document.querySelectorAll("nav button").forEach(button=>button.addEventListener("click",()=>{document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active",x===button));document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===button.dataset.page));if(button.dataset.page==="activity")loadActivity();if(button.dataset.page==="wallets")loadDashboard();}));
-document.addEventListener("click",event=>{const copy=event.target.closest("[data-copy]");if(copy){const address=copy.dataset.copy;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(address).then(()=>{copy.textContent="Copied";setTimeout(()=>copy.textContent="Copy address",1400);}).catch(()=>window.prompt("Copy wallet address",address));}else{window.prompt("Copy wallet address",address);}return;}const remove=event.target.closest("[data-remove]");if(remove){removeWallet(remove.dataset.remove);return;}const wallet=event.target.closest("[data-wallet]");if(wallet){openWalletDetails(wallet.dataset.wallet);return;}const refresh=event.target.closest("[data-refresh]");if(refresh){if(refresh.dataset.refresh==="activity")loadActivity();else if(refresh.dataset.refresh==="recent")loadRecentAlerts();else loadDashboard();}});
+document.addEventListener("click",event=>{const copy=event.target.closest("[data-copy]");if(copy){const address=copy.dataset.copy;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(address).then(()=>{copy.textContent="Copied";setTimeout(()=>copy.textContent="Copy address",1400);}).catch(()=>window.prompt("Copy wallet address",address));}else{window.prompt("Copy wallet address",address);}return;}const remove=event.target.closest("[data-remove]");if(remove){removeWallet(remove.dataset.remove);return;}const wallet=event.target.closest("[data-wallet]");if(wallet){openWalletDetails(wallet.dataset.wallet);return;}const refresh=event.target.closest("[data-refresh]");if(refresh){if(refresh.dataset.refresh==="activity")loadActivity();else if(refresh.dataset.refresh==="recent")loadRecentAlerts(true);else loadDashboard();}});
 document.getElementById("backToWallets").addEventListener("click",()=>{document.querySelectorAll(".page").forEach(p=>p.classList.toggle("active",p.id==="wallets"));document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("active",b.dataset.page==="wallets"));});
 document.getElementById("refreshWalletActivity").addEventListener("click",()=>{const active=document.getElementById("walletDetailCard").querySelector("[data-wallet]");if(active)openWalletDetails(active.dataset.wallet);});
 document.getElementById("walletSearch").addEventListener("input",renderManagedWallets);
